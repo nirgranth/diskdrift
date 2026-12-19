@@ -1,0 +1,10 @@
+[package]
+name = "diskdrift-diff"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+diskdrift-platform = { path = "../diskdrift-platform" }
+thiserror.workspace = true

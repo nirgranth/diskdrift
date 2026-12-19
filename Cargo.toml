@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/diskdrift-platform",
+    "crates/diskdrift-diff",
+    "crates/diskdrift-store",
+    "crates/diskdrift-analytics",
+    "crates/diskdrift-bench",
+    "crates/diskdrift-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+crossbeam-deque = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

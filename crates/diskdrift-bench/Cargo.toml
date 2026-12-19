@@ -1,0 +1,11 @@
+[package]
+name = "diskdrift-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+diskdrift-diff = { path = "../diskdrift-diff" }
+diskdrift-platform = { path = "../diskdrift-platform" }
+diskdrift-store = { path = "../diskdrift-store" }
