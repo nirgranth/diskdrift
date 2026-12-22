@@ -32,6 +32,7 @@ type ActiveEntityRow = (
     i64,
     i64,
     i64,
+    i64,
 );
 
 type ActiveDirRow = (
@@ -58,6 +59,8 @@ pub struct IncrementalCommitSummary {
     pub items_processed: usize,
     pub dirty_ancestors_updated: usize,
     pub change_events_materialized: usize,
+    pub total_files: i64,
+    pub total_dirs: i64,
     pub total_logical_bytes: i64,
     pub total_alloc_bytes: i64,
 }
@@ -80,10 +83,10 @@ struct DirDelta {
 
 impl DirDelta {
     fn add(&mut self, other: DirDelta) {
-        self.logical += other.logical;
-        self.alloc += other.alloc;
-        self.files += other.files;
-        self.dirs += other.dirs;
+        self.logical = self.logical.saturating_add(other.logical);
+        self.alloc = self.alloc.saturating_add(other.alloc);
+        self.files = self.files.saturating_add(other.files);
+        self.dirs = self.dirs.saturating_add(other.dirs);
     }
     fn is_zero(&self) -> bool {
         self.logical == 0 && self.alloc == 0 && self.files == 0 && self.dirs == 0
@@ -205,12 +208,12 @@ impl FsStore {
         touched: Vec<UsnTouchedItem>,
         exclude_dirs: &[String],
         mut os_dir_resolver: F,
-    ) -> Vec<UsnTouchedItem>
+    ) -> Result<Vec<UsnTouchedItem>>
     where
         F: FnMut(FileId128) -> Option<String>,
     {
         if exclude_dirs.is_empty() {
-            return touched;
+            return Ok(touched);
         }
         let excludes_norm: Vec<String> = exclude_dirs
             .iter()
@@ -218,7 +221,7 @@ impl FsStore {
             .filter(|s| !s.is_empty())
             .collect();
         if excludes_norm.is_empty() {
-            return touched;
+            return Ok(touched);
         }
 
         // In-batch directory overrides (post-move / post-rename live parent + name).
@@ -263,228 +266,293 @@ impl FsStore {
         // Lower bound on distinct ancestors strictly above a node (from capped walks).
         let mut min_ancestors_above: HashMap<FileId128, usize> = HashMap::new();
 
-        let mut resolve_parent = |pfid: FileId128, child_name: &str| -> Option<bool> {
-            let verdict = if let Some(&v) = dir_cache.get(&pfid) {
-                v
-            } else {
-            let mut curr = Some(pfid);
-            // (dir_fid, dir_name) collected bottom-up from `pfid` toward the root.
-            let mut walked: Vec<(FileId128, String)> = Vec::new();
-            let mut visited: HashSet<FileId128> = HashSet::new();
-            enum BaseKind {
-                Excluded,
-                Clean { depth: usize, path: Option<PathBuf> },
-                Unresolved,
-            }
-            let mut base_kind: Option<BaseKind> = None;
-            let mut hit_depth_cap = false;
+        let mut resolve_dir_verdict =
+            |target_fid: FileId128| -> Result<(DirVerdict, Option<String>)> {
+                if let Some(&v) = dir_cache.get(&target_fid) {
+                    let p = if matches!(v, DirVerdict::CleanShallow) {
+                        shallow_paths.get(&target_fid).cloned()
+                    } else {
+                        None
+                    };
+                    return Ok((v, p));
+                }
+                let mut curr = Some(target_fid);
+                // (dir_fid, dir_name) collected bottom-up from `target_fid` toward the root.
+                let mut walked: Vec<(FileId128, String)> = Vec::new();
+                let mut visited: HashSet<FileId128> = HashSet::new();
+                enum BaseKind {
+                    Excluded,
+                    Clean { depth: usize, path: Option<PathBuf> },
+                    Unresolved,
+                }
+                let mut base_kind: Option<BaseKind> = None;
+                let mut hit_depth_cap = false;
 
-            while let Some(id) = curr {
-                if !visited.insert(id) {
-                    base_kind = Some(BaseKind::Unresolved);
-                    break;
-                }
-                if visited.len() > 32_768 {
-                    hit_depth_cap = true;
-                    break;
-                }
-                if let Some(&rem) = min_ancestors_above.get(&id) {
-                    if walked.len().saturating_add(1).saturating_add(rem) > 32_768 {
+                while let Some(id) = curr {
+                    if !visited.insert(id) {
+                        base_kind = Some(BaseKind::Unresolved);
+                        break;
+                    }
+                    if visited.len() > 32_768 {
                         hit_depth_cap = true;
                         break;
                     }
-                }
-                if let Some(&verdict) = dir_cache.get(&id) {
-                    base_kind = Some(match verdict {
-                        DirVerdict::Excluded => BaseKind::Excluded,
-                        DirVerdict::CleanShallow => {
-                            let p = shallow_paths.get(&id).map(PathBuf::from);
-                            let d = p
-                                .as_ref()
-                                .map(|pb| path_segment_count(&pb.to_string_lossy()))
-                                .unwrap_or(max_exclude_depth);
-                            BaseKind::Clean { depth: d, path: p }
+                    if let Some(&rem) = min_ancestors_above.get(&id) {
+                        if walked.len().saturating_add(1).saturating_add(rem) > 32_768 {
+                            hit_depth_cap = true;
+                            break;
                         }
-                        DirVerdict::CleanDeep => BaseKind::Clean {
-                            depth: max_exclude_depth,
-                            path: None,
-                        },
-                        DirVerdict::Unresolved => BaseKind::Unresolved,
-                    });
-                    break;
-                }
-                // Check live in-batch hierarchy FIRST (before pre-batch DB paths).
-                if let Some((next_pfid, dname)) = batch_dirs.get(&id) {
-                    walked.push((id, dname.clone()));
-                    curr = *next_pfid;
-                    continue;
-                }
-                // Step ONE DB level at a time (cached per fid) so `batch_dirs` overrides any moved ancestor!
-                let db_step = if let Some(cached) = db_step_cache.get(&id) {
-                    cached.clone()
-                } else {
-                    let fetched = self.lookup_active_dir_step(volume_id, id).ok().flatten();
-                    db_step_cache.insert(id, fetched.clone());
-                    fetched
-                };
-                if let Some((parent_fid, dname)) = db_step {
-                    walked.push((id, dname));
-                    if let Some(next_fid) = parent_fid {
-                        curr = Some(next_fid);
+                    }
+                    if let Some(&verdict) = dir_cache.get(&id) {
+                        base_kind = Some(match verdict {
+                            DirVerdict::Excluded => BaseKind::Excluded,
+                            DirVerdict::CleanShallow => {
+                                let p = shallow_paths.get(&id).map(PathBuf::from);
+                                let d = p
+                                    .as_ref()
+                                    .map(|pb| path_segment_count(&pb.to_string_lossy()))
+                                    .unwrap_or(max_exclude_depth);
+                                BaseKind::Clean { depth: d, path: p }
+                            }
+                            DirVerdict::CleanDeep => BaseKind::Clean {
+                                depth: max_exclude_depth,
+                                path: None,
+                            },
+                            DirVerdict::Unresolved => BaseKind::Unresolved,
+                        });
+                        break;
+                    }
+                    // Check live in-batch hierarchy FIRST (before pre-batch DB paths).
+                    if let Some((next_pfid, dname)) = batch_dirs.get(&id) {
+                        walked.push((id, dname.clone()));
+                        curr = *next_pfid;
                         continue;
                     }
-                    // Reached the volume root inside DB.
-                    base_kind = Some(BaseKind::Clean {
-                        depth: 0,
-                        path: Some(PathBuf::new()),
-                    });
-                    break;
-                }
-                // Fallback for directories omitted from baseline DB (e.g. db_dir / local_data_dir).
-                if let Some(base) = os_dir_resolver(id) {
-                    if diskdrift_platform::is_path_excluded_normalized(&base, &excludes_norm) {
-                        dir_cache.insert(id, DirVerdict::Excluded);
-                        base_kind = Some(BaseKind::Excluded);
+                    // Step ONE DB level at a time (cached per fid) so `batch_dirs` overrides any moved ancestor!
+                    let db_step = if let Some(cached) = db_step_cache.get(&id) {
+                        cached.clone()
                     } else {
-                        let d = path_segment_count(&base);
-                        if d < max_exclude_depth {
-                            shallow_paths.insert(id, base.clone());
-                            dir_cache.insert(id, DirVerdict::CleanShallow);
-                            base_kind = Some(BaseKind::Clean {
-                                depth: d,
-                                path: Some(PathBuf::from(base)),
-                            });
-                        } else {
-                            dir_cache.insert(id, DirVerdict::CleanDeep);
-                            base_kind = Some(BaseKind::Clean {
-                                depth: d,
-                                path: None,
-                            });
-                        }
-                    }
-                    break;
-                }
-                dir_cache.insert(id, DirVerdict::Unresolved);
-                base_kind = Some(BaseKind::Unresolved);
-                break;
-            }
-
-            if hit_depth_cap {
-                let len = walked.len();
-                let tail_rem = curr
-                    .and_then(|id| min_ancestors_above.get(&id).copied())
-                    .map(|r| r.saturating_add(1))
-                    .unwrap_or(1);
-                for (i, (wid, _)) in walked.into_iter().enumerate() {
-                    let rem = (len - 1 - i).saturating_add(tail_rem);
-                    min_ancestors_above
-                        .entry(wid)
-                        .and_modify(|v| *v = (*v).max(rem))
-                        .or_insert(rem);
-                }
-                // Do not poison `dir_cache` for intermediate shallow ancestors.
-                return None;
-            }
-
-            let final_verdict = match base_kind.unwrap_or(BaseKind::Unresolved) {
-                BaseKind::Excluded => {
-                    for (wid, _) in walked {
-                        dir_cache.insert(wid, DirVerdict::Excluded);
-                    }
-                    dir_cache.get(&pfid).copied().unwrap_or(DirVerdict::Excluded)
-                }
-                BaseKind::Clean {
-                    mut depth,
-                    mut path,
-                } => {
-                    let mut excluded = false;
-                    for (wid, wname) in walked.into_iter().rev() {
-                        if excluded {
-                            dir_cache.insert(wid, DirVerdict::Excluded);
+                        let fetched = self.lookup_active_dir_step(volume_id, id)?;
+                        db_step_cache.insert(id, fetched.clone());
+                        fetched
+                    };
+                    if let Some((parent_fid, dname)) = db_step {
+                        walked.push((id, dname));
+                        if let Some(next_fid) = parent_fid {
+                            curr = Some(next_fid);
                             continue;
                         }
-                        depth = depth.saturating_add(1);
-                        if let Some(ref mut p) = path {
-                            p.push(&wname);
-                            let ps = p.to_string_lossy();
-                            if diskdrift_platform::is_path_excluded_normalized(&ps, &excludes_norm) {
-                                excluded = true;
-                                path = None;
-                                dir_cache.insert(wid, DirVerdict::Excluded);
-                            } else if depth < max_exclude_depth {
-                                shallow_paths.insert(wid, ps.into_owned());
-                                dir_cache.insert(wid, DirVerdict::CleanShallow);
+                        // Reached the volume root inside DB.
+                        base_kind = Some(BaseKind::Clean {
+                            depth: 0,
+                            path: Some(PathBuf::new()),
+                        });
+                        break;
+                    }
+                    // Fallback for directories omitted from baseline DB (e.g. db_dir / local_data_dir).
+                    if let Some(base) = os_dir_resolver(id) {
+                        if diskdrift_platform::is_path_excluded_normalized(&base, &excludes_norm) {
+                            dir_cache.insert(id, DirVerdict::Excluded);
+                            base_kind = Some(BaseKind::Excluded);
+                        } else {
+                            let d = path_segment_count(&base);
+                            if d < max_exclude_depth {
+                                shallow_paths.insert(id, base.clone());
+                                dir_cache.insert(id, DirVerdict::CleanShallow);
+                                base_kind = Some(BaseKind::Clean {
+                                    depth: d,
+                                    path: Some(PathBuf::from(base)),
+                                });
                             } else {
-                                path = None;
+                                dir_cache.insert(id, DirVerdict::CleanDeep);
+                                base_kind = Some(BaseKind::Clean {
+                                    depth: d,
+                                    path: None,
+                                });
+                            }
+                        }
+                        break;
+                    }
+                    dir_cache.insert(id, DirVerdict::Unresolved);
+                    base_kind = Some(BaseKind::Unresolved);
+                    break;
+                }
+
+                if hit_depth_cap {
+                    let len = walked.len();
+                    let tail_rem = curr
+                        .and_then(|id| min_ancestors_above.get(&id).copied())
+                        .map(|r| r.saturating_add(1))
+                        .unwrap_or(1);
+                    for (i, (wid, _)) in walked.into_iter().enumerate() {
+                        let rem = (len - 1 - i).saturating_add(tail_rem);
+                        min_ancestors_above
+                            .entry(wid)
+                            .and_modify(|v| *v = (*v).max(rem))
+                            .or_insert(rem);
+                    }
+                    // Do not poison `dir_cache` for intermediate shallow ancestors.
+                    return Ok((DirVerdict::Unresolved, None));
+                }
+
+                let final_verdict = match base_kind.unwrap_or(BaseKind::Unresolved) {
+                    BaseKind::Excluded => {
+                        for (wid, _) in walked {
+                            dir_cache.insert(wid, DirVerdict::Excluded);
+                        }
+                        dir_cache
+                            .get(&target_fid)
+                            .copied()
+                            .unwrap_or(DirVerdict::Excluded)
+                    }
+                    BaseKind::Clean {
+                        mut depth,
+                        mut path,
+                    } => {
+                        let mut excluded = false;
+                        for (wid, wname) in walked.into_iter().rev() {
+                            if excluded {
+                                dir_cache.insert(wid, DirVerdict::Excluded);
+                                continue;
+                            }
+                            depth = depth.saturating_add(1);
+                            if let Some(ref mut p) = path {
+                                p.push(&wname);
+                                let ps = p.to_string_lossy();
+                                if diskdrift_platform::is_path_excluded_normalized(
+                                    &ps,
+                                    &excludes_norm,
+                                ) {
+                                    excluded = true;
+                                    path = None;
+                                    dir_cache.insert(wid, DirVerdict::Excluded);
+                                } else if depth < max_exclude_depth {
+                                    shallow_paths.insert(wid, ps.into_owned());
+                                    dir_cache.insert(wid, DirVerdict::CleanShallow);
+                                } else {
+                                    path = None;
+                                    dir_cache.insert(wid, DirVerdict::CleanDeep);
+                                }
+                            } else {
                                 dir_cache.insert(wid, DirVerdict::CleanDeep);
                             }
-                        } else {
-                            dir_cache.insert(wid, DirVerdict::CleanDeep);
                         }
+                        dir_cache
+                            .get(&target_fid)
+                            .copied()
+                            .unwrap_or(DirVerdict::CleanDeep)
                     }
-                    dir_cache
-                        .get(&pfid)
-                        .copied()
-                        .unwrap_or(DirVerdict::CleanDeep)
-                }
-                BaseKind::Unresolved => {
-                    for (wid, _) in walked {
-                        dir_cache.insert(wid, DirVerdict::Unresolved);
+                    BaseKind::Unresolved => {
+                        for (wid, _) in walked {
+                            dir_cache.insert(wid, DirVerdict::Unresolved);
+                        }
+                        dir_cache.insert(target_fid, DirVerdict::Unresolved);
+                        DirVerdict::Unresolved
                     }
-                    dir_cache.insert(pfid, DirVerdict::Unresolved);
-                    DirVerdict::Unresolved
+                };
+                let p = if matches!(final_verdict, DirVerdict::CleanShallow) {
+                    shallow_paths.get(&target_fid).cloned()
+                } else {
+                    None
+                };
+                Ok((final_verdict, p))
+            };
+
+        let path_encloses_any_exclude = |dir_path: &str| -> bool {
+            let norm = diskdrift_platform::normalize_match_path(dir_path);
+            let sep = if cfg!(windows) { '\\' } else { '/' };
+            let trimmed = norm.trim_end_matches(sep);
+            let prefix = format!("{}{}", trimmed, sep);
+            excludes_norm
+                .iter()
+                .any(|ex| ex == norm.as_str() || ex.starts_with(&prefix))
+        };
+
+        let mut out = Vec::with_capacity(touched.len());
+        for item in touched {
+            let is_dir_rename = item.was_renamed
+                && item.live_stat.as_ref().is_some_and(|s| s.is_dir)
+                && !item.is_deleted;
+            if is_dir_rename
+                && !excludes_norm.is_empty()
+                && self.has_active_entity_by_fid(volume_id, item.file_id)?
+            {
+                let (live_verdict, live_path_opt) = resolve_dir_verdict(item.file_id)?;
+                if let (DirVerdict::CleanShallow, Some(ref live_path)) =
+                    (live_verdict, live_path_opt)
+                {
+                    if path_encloses_any_exclude(live_path) {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "directory '{}' moved/renamed over an exclusion boundary",
+                            item.name
+                        ))
+                        .into());
+                    }
                 }
+                // Also check the old DB path of the tracked directory in case it moved OUT
+                // of a path that previously contained an excluded subdirectory.
+                if let Some(old_path) = self.lookup_active_dir_path(volume_id, item.file_id)? {
+                    if path_encloses_any_exclude(&old_path) {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "directory '{}' moved/renamed out of an exclusion boundary",
+                            item.name
+                        ))
+                        .into());
+                    }
+                }
+            }
+            let Some(pfid) = item.parent_file_id else {
+                out.push(item);
+                continue;
             };
-            final_verdict
-            };
-            match verdict {
-                DirVerdict::Excluded => Some(true),
-                DirVerdict::CleanDeep => Some(false),
-                DirVerdict::Unresolved => None,
-                DirVerdict::CleanShallow => {
-                    let parent_path = shallow_paths.get(&pfid)?;
+            let is_excluded = match resolve_dir_verdict(pfid)? {
+                (DirVerdict::Excluded, _) => Some(true),
+                (DirVerdict::CleanDeep, _) => Some(false),
+                (DirVerdict::Unresolved, _) => None,
+                (DirVerdict::CleanShallow, Some(parent_path)) => {
                     let mut full = PathBuf::from(parent_path);
-                    full.push(child_name);
+                    full.push(&item.name);
                     Some(diskdrift_platform::is_path_excluded_normalized(
                         &full.to_string_lossy(),
                         &excludes_norm,
                     ))
                 }
-            }
-        };
-
-        let mut out = Vec::with_capacity(touched.len());
-        for item in touched {
-            let Some(pfid) = item.parent_file_id else {
-                out.push(item);
-                continue;
+                (DirVerdict::CleanShallow, None) => None,
             };
-            let Some(is_excluded) = resolve_parent(pfid, &item.name) else {
+            let Some(is_excluded) = is_excluded else {
                 // Keep unresolved items so commit_incremental_snapshot triggers fallback.
                 out.push(item);
                 continue;
             };
             if is_excluded {
-                if self
-                    .has_active_entity_by_fid(volume_id, item.file_id)
-                    .unwrap_or(false)
-                {
-                    // Previously tracked item moved into (or deleted inside) an excluded dir:
-                    // always retire cleanly as DELETED so no ghost active row remains.
-                    out.push(UsnTouchedItem {
-                        file_id: item.file_id,
-                        parent_file_id: item.parent_file_id,
-                        name: item.name,
-                        is_deleted: true,
-                        was_renamed: false,
-                        live_stat: None,
-                    });
+                if self.has_active_entity_by_fid(volume_id, item.file_id)? {
+                    if item
+                        .live_stat
+                        .as_ref()
+                        .is_some_and(|s| !s.is_dir && s.hard_link_count > 1)
+                    {
+                        // A hard link was created inside an excluded dir for an existing tracked
+                        // file; keep the item intact so incremental commit triggers fallback rather
+                        // than deleting the surviving tracked link.
+                        out.push(item);
+                    } else {
+                        // Previously tracked item moved into (or deleted inside) an excluded dir:
+                        // retire cleanly as DELETED so no ghost active row remains.
+                        out.push(UsnTouchedItem {
+                            file_id: item.file_id,
+                            parent_file_id: item.parent_file_id,
+                            name: item.name,
+                            is_deleted: true,
+                            was_renamed: false,
+                            live_stat: None,
+                        });
+                    }
                 }
                 continue;
             }
             out.push(item);
         }
-        out
+        Ok(out)
     }
 
     /// Returns the latest completed snapshot's USN cursor and count of consecutive
@@ -538,10 +606,27 @@ impl FsStore {
         new_cursor: UsnJournalCursor,
         touched: &[UsnTouchedItem],
     ) -> Result<IncrementalCommitSummary> {
-        let prev = self
+        self.commit_incremental_snapshot_checked(volume_id, None, new_cursor, touched)
+    }
+
+    /// Variant of `commit_incremental_snapshot` that validates inside the immediate write
+    /// transaction that `expected_prev` is still the latest completed baseline snapshot and cursor.
+    pub fn commit_incremental_snapshot_checked(
+        &mut self,
+        volume_id: i64,
+        expected_prev: Option<(i64, UsnJournalCursor)>,
+        new_cursor: UsnJournalCursor,
+        touched: &[UsnTouchedItem],
+    ) -> Result<IncrementalCommitSummary> {
+        let now = unix_now();
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let prev = tx
             .query_row(
-                "SELECT snap_id, snap_seq, total_files, total_dirs, total_logical_bytes, total_alloc_bytes
+                "SELECT snap_id, snap_seq, total_files, total_dirs, total_logical_bytes, total_alloc_bytes,
+                        usn_journal_id, next_usn
                  FROM snapshots
                  WHERE volume_id = ?1 AND status = 'COMPLETED'
                  ORDER BY snap_seq DESC LIMIT 1",
@@ -554,34 +639,75 @@ impl FsStore {
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((prev_snap_id, _prev_seq, prev_files, prev_dirs, prev_logical, prev_alloc)) = prev
+        let Some((
+            prev_snap_id,
+            _prev_seq,
+            prev_files,
+            prev_dirs,
+            prev_logical,
+            prev_alloc,
+            prev_jid,
+            prev_usn,
+        )) = prev
         else {
             bail!("Cannot commit incremental snapshot without a completed baseline snapshot.");
         };
+        let vol_fs_type: String = tx
+            .query_row(
+                "SELECT fs_type FROM volumes WHERE volume_id = ?1",
+                params![volume_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| diskdrift_platform::UNKNOWN_FS_TYPE.to_string());
+        let allow_mft_ctime_reuse = vol_fs_type.eq_ignore_ascii_case("NTFS");
 
-        let next_seq: i64 = self.conn.query_row(
+        if let Some((exp_snap_id, exp_cursor)) = expected_prev {
+            if prev_snap_id != exp_snap_id
+                || prev_jid != Some(exp_cursor.journal_id as i64)
+                || prev_usn != Some(exp_cursor.next_usn)
+            {
+                return Err(IncrementalFallbackRequired(
+                    "baseline snapshot or USN cursor changed concurrently before commit".into(),
+                )
+                .into());
+            }
+        }
+
+        let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(snap_seq), 0) + 1 FROM snapshots WHERE volume_id = ?1",
             params![volume_id],
             |r| r.get(0),
         )?;
 
-        let now = unix_now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inc_diff_cfg = DiffConfig {
+            heuristic_min_bytes: i64::MAX,
+            enable_partial_blake3: false,
+            mft_reuse_ctime_tolerance_ns: if allow_mft_ctime_reuse {
+                DiffConfig::default().mft_reuse_ctime_tolerance_ns
+            } else {
+                i64::MAX
+            },
+            ..Default::default()
+        };
+        let inc_diff_cfg_json = serde_json::to_string(&inc_diff_cfg).ok();
 
+        let snap_id = crate::allocate_next_snap_id(&tx)?;
         tx.execute(
             "INSERT INTO snapshots
-             (volume_id, snap_seq, parent_snap_id, scan_mode, status, started_at,
+             (snap_id, volume_id, snap_seq, parent_snap_id, scan_mode, status, started_at,
               total_files, total_dirs, total_logical_bytes, total_alloc_bytes,
-              usn_journal_id, next_usn)
-             VALUES (?1, ?2, ?3, 'INCREMENTAL_USN', 'RECONCILING', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              usn_journal_id, next_usn, diff_config_json)
+             VALUES (?1, ?2, ?3, ?4, 'INCREMENTAL_USN', 'RECONCILING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
+                snap_id,
                 volume_id,
                 next_seq,
                 prev_snap_id,
@@ -591,29 +717,37 @@ impl FsStore {
                 prev_logical,
                 prev_alloc,
                 new_cursor.journal_id as i64,
-                new_cursor.next_usn
+                new_cursor.next_usn,
+                inc_diff_cfg_json
             ],
         )?;
-        let snap_id = tx.last_insert_rowid();
 
         let mut dir_deltas: HashMap<i64, DirDelta> = HashMap::new();
         let mut net_total = DirDelta::default();
         let mut events_written = 0usize;
 
-        // Helper closure to resolve a FileId128 to an existing active entity_id
+        // Helper closure to resolve a FileId128 to an existing non-reparse active directory entity_id.
         let lookup_entity_by_fid = |tx: &rusqlite::Transaction, fid: FileId128| -> Result<Option<i64>> {
-            tx.query_row(
-                "SELECT e.entity_id
-                 FROM entities e
-                 JOIN entity_versions ev ON ev.entity_id = e.entity_id
-                 WHERE e.volume_id = ?1 AND e.file_id_hi = ?2 AND e.file_id_lo = ?3
-                   AND e.is_dir = 1 AND ev.valid_to_seq IS NULL
-                 ORDER BY e.first_seen_seq DESC LIMIT 1",
-                params![volume_id, fid.hi, fid.lo],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
+            let row: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT e.entity_id, ev.reparse_tag
+                     FROM entities e
+                     JOIN entity_versions ev ON ev.entity_id = e.entity_id
+                     WHERE e.volume_id = ?1 AND e.file_id_hi = ?2 AND e.file_id_lo = ?3
+                       AND e.is_dir = 1 AND ev.valid_to_seq IS NULL
+                     ORDER BY e.first_seen_seq DESC LIMIT 1",
+                    params![volume_id, fid.hi, fid.lo],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((_, reparse_tag)) if reparse_tag != 0 => Err(IncrementalFallbackRequired(
+                    "cannot admit incremental change under a skipped reparse-point directory".into(),
+                )
+                .into()),
+                Some((eid, _)) => Ok(Some(eid)),
+                None => Ok(None),
+            }
         };
 
         let query_existing_matching = |tx: &rusqlite::Transaction,
@@ -625,7 +759,7 @@ impl FsStore {
                 "SELECT e.entity_id, ev.version_id, e.is_dir, ev.parent_entity_id, ev.name,
                         ev.ext_id, ev.logical_size, ev.alloc_size, ev.file_count, ev.dir_count,
                         ev.mtime_ns, ev.attributes, ev.is_partial, ev.hard_link_count,
-                        COALESCE(ev.ctime_ns, 0), ev.valid_from_seq
+                        COALESCE(ev.ctime_ns, 0), ev.valid_from_seq, ev.reparse_tag
                  FROM entities e
                  JOIN entity_versions ev ON ev.entity_id = e.entity_id
                  WHERE e.volume_id = ?1 AND e.file_id_hi = ?2 AND e.file_id_lo = ?3
@@ -650,6 +784,7 @@ impl FsStore {
                     r.get(13)?,
                     r.get(14)?,
                     r.get(15)?,
+                    r.get(16)?,
                 ))
             })?;
             for r in mapped {
@@ -701,6 +836,12 @@ impl FsStore {
                     live_file_idx.insert(key, pending_files.len());
                     pending_files.push(item);
                 }
+            } else {
+                return Err(IncrementalFallbackRequired(format!(
+                    "incremental item '{}' is not deleted yet lacks live stat metadata",
+                    item.name
+                ))
+                .into());
             }
         }
 
@@ -720,7 +861,10 @@ impl FsStore {
                     }
                 };
                 if parent_ready {
-                    known_dir_fids.insert(item.file_id);
+                    // Do not expose reparse-point directories as traversable incremental parents.
+                    if item.live_stat.as_ref().is_some_and(|s| s.reparse_tag == 0) {
+                        known_dir_fids.insert(item.file_id);
+                    }
                     ordered_live.push(item);
                     made_progress = true;
                 } else {
@@ -748,6 +892,7 @@ impl FsStore {
 
         // Apply non-deleted dirs (parent-first) then non-deleted files.
         let mut moved_dir_eids: Vec<i64> = Vec::new();
+        let mut touched_slots: HashSet<(Option<i64>, String)> = HashSet::new();
         for item in ordered_live {
             let Some(stat) = &item.live_stat else {
                 continue;
@@ -763,9 +908,42 @@ impl FsStore {
                         .into());
                     }
                 },
-                None => None,
+                None => {
+                    if !stat.is_dir {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "rootless non-directory incremental item '{}'",
+                            stat.name
+                        ))
+                        .into());
+                    }
+                    None
+                }
             };
             let existing = query_existing_matching(&tx, item.file_id, new_parent_eid, &stat.name)?;
+            if new_parent_eid.is_none() {
+                let existing_root: Option<i64> = tx
+                    .query_row(
+                        "SELECT ev.entity_id FROM entity_versions ev
+                         JOIN entities e ON e.entity_id = ev.entity_id
+                         WHERE ev.volume_id = ?1 AND ev.parent_entity_id IS NULL AND e.is_dir = 1
+                           AND ev.valid_to_seq IS NULL
+                         LIMIT 1",
+                        params![volume_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let matches_root = matches!(
+                    (&existing, existing_root),
+                    (Some(row), Some(r_eid)) if row.0 == r_eid && row.3.is_none()
+                );
+                if !matches_root {
+                    return Err(IncrementalFallbackRequired(format!(
+                        "incremental batch cannot introduce or replace root directory '{}'",
+                        stat.name
+                    ))
+                    .into());
+                }
+            }
 
             let ext_id: Option<i64> = if stat.is_dir {
                 None
@@ -780,6 +958,13 @@ impl FsStore {
 
             match existing {
                 None => {
+                    if stat.is_dir && item.was_renamed {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "unrecognized directory '{}' arrived via move/rename (may contain untracked subtree)",
+                            stat.name
+                        ))
+                        .into());
+                    }
                     if !stat.is_dir && stat.hard_link_count > 1 {
                         return Err(IncrementalFallbackRequired(format!(
                             "newly added hard-linked file '{}' (count {})",
@@ -788,6 +973,7 @@ impl FsStore {
                         .into());
                     }
                     // Newly added entity
+                    touched_slots.insert((new_parent_eid, stat.name.clone()));
                     tx.execute(
                         "INSERT INTO entities (volume_id, file_id_hi, file_id_lo, is_dir, first_seen_seq)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -832,7 +1018,7 @@ impl FsStore {
                     }
                     net_total.add(d);
                 }
-                Some((eid, ver_id, is_dir, old_parent, old_name, _old_ext, old_l, old_a, old_fc, old_dc, old_mt, old_at, old_partial, old_hl, old_ct, old_valid_from_seq)) => {
+                Some((eid, ver_id, is_dir, old_parent, old_name, _old_ext, old_l, old_a, old_fc, old_dc, old_mt, old_at, old_partial, old_hl, old_ct, old_valid_from_seq, old_rtag)) => {
                     if is_dir != stat.is_dir {
                         return Err(IncrementalFallbackRequired(format!(
                             "entity kind flipped (is_dir {}->{}) for '{}' (MFT slot reuse)",
@@ -840,8 +1026,16 @@ impl FsStore {
                         ))
                         .into());
                     }
+                    if is_dir && old_rtag != stat.reparse_tag as i64 {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "directory '{}' changed reparse tag ({} -> {})",
+                            stat.name, old_rtag, stat.reparse_tag
+                        ))
+                        .into());
+                    }
                     let ctime_tol_ns = DiffConfig::default().mft_reuse_ctime_tolerance_ns;
-                    if !stat.is_dir
+                    if allow_mft_ctime_reuse
+                        && !stat.is_dir
                         && old_ct > 0
                         && stat.ctime_ns > old_ct.saturating_add(ctime_tol_ns)
                         && old_name != stat.name
@@ -863,9 +1057,19 @@ impl FsStore {
                     let new_l = if is_dir { old_l } else { stat.logical_size };
                     let new_a = if is_dir { old_a } else { stat.alloc_size };
                     let moved = old_parent != new_parent_eid;
+                    if moved && is_dir && old_partial {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "partial directory '{}' moved (ancestor completeness must be recomputed)",
+                            stat.name
+                        ))
+                        .into());
+                    }
                     let renamed = old_name != stat.name;
                     let size_changed = new_l != old_l || new_a != old_a;
-                    let meta_changed = old_mt != stat.mtime_ns || old_at != stat.attributes as i64;
+                    let meta_changed = old_mt != stat.mtime_ns
+                        || old_ct != stat.ctime_ns
+                        || old_at != stat.attributes as i64
+                        || old_rtag != stat.reparse_tag as i64;
 
                     if !moved && !renamed && !size_changed && !meta_changed {
                         continue;
@@ -879,15 +1083,22 @@ impl FsStore {
                         .into());
                     }
 
+                    if moved || renamed {
+                        touched_slots.insert((new_parent_eid, stat.name.clone()));
+                    }
                     let ctype = if moved && renamed {
                         "RENAMED_AND_MOVED"
                     } else if moved {
                         "MOVED"
                     } else if renamed {
                         "RENAMED"
-                    } else if new_l > old_l || new_a > old_a {
+                    } else if new_a > old_a {
                         "SIZE_INCREASED"
-                    } else if new_l < old_l || new_a < old_a {
+                    } else if new_a < old_a {
+                        "SIZE_DECREASED"
+                    } else if new_l > old_l {
+                        "SIZE_INCREASED"
+                    } else if new_l < old_l {
                         "SIZE_DECREASED"
                     } else {
                         "MODIFIED_META"
@@ -986,6 +1197,13 @@ impl FsStore {
                     ))
                     .into());
                 }
+                if (item.parent_file_id.is_some() && row.3 != parent_eid) || row.4 != item.name {
+                    return Err(IncrementalFallbackRequired(format!(
+                        "deleted item '{}' path differed from active baseline '{}'",
+                        item.name, row.4
+                    ))
+                    .into());
+                }
                 if row.15 >= next_seq {
                     return Err(IncrementalFallbackRequired(format!(
                         "entity '{}' (entity_id {}) both mutated and deleted within snapshot seq {}",
@@ -1003,11 +1221,60 @@ impl FsStore {
         // accounted for in `deleted_eids` (e.g. moving a tracked directory into an excluded dir
         // emits no child USN records). Falling back prevents ghost active descendants in
         // `entity_versions`, FTS5 `GlobalSearch`, and `has_active_entity_by_fid`.
+        let has_hardlinked_descendant =
+            |tx: &rusqlite::Transaction<'_>, root_dir_eid: i64| -> Result<bool> {
+                let found: Option<i64> = tx
+                    .query_row(
+                        "WITH RECURSIVE sub(entity_id, depth) AS (
+                             SELECT entity_id, 0 FROM entity_versions
+                             WHERE volume_id = ?1 AND parent_entity_id = ?2 AND valid_to_seq IS NULL
+                             UNION ALL
+                             SELECT ev.entity_id, s.depth + 1 FROM sub s
+                             JOIN entity_versions ev
+                               ON ev.volume_id = ?1 AND ev.parent_entity_id = s.entity_id AND ev.valid_to_seq IS NULL
+                             WHERE s.depth < 32768
+                         )
+                         SELECT 1 FROM sub
+                         JOIN entity_versions ev ON ev.entity_id = sub.entity_id AND ev.valid_to_seq IS NULL
+                         JOIN entities e ON e.entity_id = sub.entity_id
+                         WHERE e.is_dir = 0 AND ev.hard_link_count > 1
+                         LIMIT 1",
+                        params![volume_id, root_dir_eid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(found.is_some())
+            };
+
+        let deleted_dir_eids: HashSet<i64> = deleted_rows
+            .iter()
+            .filter(|r| r.2)
+            .map(|r| r.0)
+            .collect();
         for row in &deleted_rows {
             if !row.2 {
                 continue;
             }
             let dir_eid = row.0;
+            if row.12 {
+                return Err(IncrementalFallbackRequired(format!(
+                    "partial directory '{}' deleted (ancestor completeness must be recomputed)",
+                    row.4
+                ))
+                .into());
+            }
+            // Only invoke the recursive CTE on top-level deleted directories; nested deleted
+            // subdirectories are already verified by their ancestor CTE plus the direct-child
+            // containment check below.
+            if row.3.is_none_or(|p| !deleted_dir_eids.contains(&p))
+                && has_hardlinked_descendant(&tx, dir_eid)?
+            {
+                return Err(IncrementalFallbackRequired(format!(
+                    "deleted directory '{}' contains hard-linked descendants",
+                    row.4
+                ))
+                .into());
+            }
             let mut child_stmt = tx.prepare_cached(
                 "SELECT entity_id FROM entity_versions
                  WHERE volume_id = ?1 AND parent_entity_id = ?2 AND valid_to_seq IS NULL",
@@ -1036,7 +1303,7 @@ impl FsStore {
                 Safe(usize),
             }
             let mut cycle_state: HashMap<i64, CycleState> = HashMap::new();
-            for start_eid in moved_dir_eids {
+            for &start_eid in &moved_dir_eids {
                 if matches!(cycle_state.get(&start_eid), Some(CycleState::Safe(_))) {
                     continue;
                 }
@@ -1094,6 +1361,15 @@ impl FsStore {
                 for id in chain.into_iter().rev() {
                     depth = depth.saturating_add(1);
                     cycle_state.insert(id, CycleState::Safe(depth));
+                }
+            }
+            for &dir_eid in &moved_dir_eids {
+                if has_hardlinked_descendant(&tx, dir_eid)? {
+                    return Err(IncrementalFallbackRequired(format!(
+                        "moved directory entity_id {} contains hard-linked descendants",
+                        dir_eid
+                    ))
+                    .into());
                 }
             }
         }
@@ -1249,6 +1525,36 @@ impl FsStore {
             }
         }
 
+        // Verify no created, moved, or renamed path collides with another remaining active
+        // entity under the same parent in O(children_of_touched_parents). Uses full Unicode
+        // slot normalization on Windows (`Ä.txt` == `ä.txt`).
+        if !touched_slots.is_empty() {
+            let mut touched_parents: HashSet<Option<i64>> = HashSet::new();
+            for (parent_eid, _) in touched_slots {
+                touched_parents.insert(parent_eid);
+            }
+            let mut sib_stmt = tx.prepare_cached(
+                "SELECT name
+                 FROM entity_versions
+                 WHERE volume_id = ?1 AND parent_entity_id IS ?2 AND valid_to_seq IS NULL",
+            )?;
+            for parent_eid in touched_parents {
+                let mut seen: HashSet<String> = HashSet::new();
+                let rows = sib_stmt.query_map(params![volume_id, parent_eid], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let name = row?;
+                    let key = crate::slot_name_key(&name);
+                    if !seen.insert(key) {
+                        return Err(IncrementalFallbackRequired(format!(
+                            "duplicate active path '{}' in incremental batch",
+                            name
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+
         // Propagate accumulated deltas upward along ONLY dirty ancestor directory chains
         let mut ancestor_totals: HashMap<i64, DirDelta> = HashMap::new();
         for (start_dir_id, delta) in dir_deltas {
@@ -1315,10 +1621,10 @@ impl FsStore {
                 .optional()?;
 
             if let Some((ver_id, peid, name, l, a, fc, dc, mt, ct, attrs, rtag, partial, valid_from_seq)) = active_dir {
-                let new_l = (l + delta.logical).max(0);
-                let new_a = (a + delta.alloc).max(0);
-                let new_fc = (fc + delta.files).max(0);
-                let new_dc = (dc + delta.dirs).max(0);
+                let new_l = l.saturating_add(delta.logical).max(0);
+                let new_a = a.saturating_add(delta.alloc).max(0);
+                let new_fc = fc.saturating_add(delta.files).max(0);
+                let new_dc = dc.saturating_add(delta.dirs).max(0);
                 if valid_from_seq == next_seq {
                     // Created or moved/renamed in this same batch: update in place to avoid
                     // inverted SCD2 intervals and duplicate FTS5 entries.
@@ -1327,6 +1633,23 @@ impl FsStore {
                          SET logical_size = ?1, alloc_size = ?2, file_count = ?3, dir_count = ?4
                          WHERE version_id = ?5",
                         params![new_l, new_a, new_fc, new_dc, ver_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE change_events
+                         SET change_type = CASE
+                                 WHEN change_type IN ('ADDED', 'MOVED', 'RENAMED', 'RENAMED_AND_MOVED') THEN change_type
+                                 WHEN ?2 > old_alloc_size THEN 'SIZE_INCREASED'
+                                 WHEN ?2 < old_alloc_size THEN 'SIZE_DECREASED'
+                                 WHEN ?1 > old_logical_size THEN 'SIZE_INCREASED'
+                                 WHEN ?1 < old_logical_size THEN 'SIZE_DECREASED'
+                                 ELSE 'MODIFIED_META'
+                             END,
+                             new_logical_size = ?1,
+                             new_alloc_size = ?2,
+                             delta_logical = ?1 - old_logical_size,
+                             delta_alloc = ?2 - old_alloc_size
+                         WHERE snap_id = ?3 AND entity_id = ?4",
+                        params![new_l, new_a, snap_id, dir_eid],
                     )?;
                 } else {
                     tx.execute(
@@ -1356,15 +1679,98 @@ impl FsStore {
                             next_seq
                         ],
                     )?;
+                    if new_l != l || new_a != a {
+                        let ctype = if new_a > a {
+                            "SIZE_INCREASED"
+                        } else if new_a < a {
+                            "SIZE_DECREASED"
+                        } else if new_l > l {
+                            "SIZE_INCREASED"
+                        } else {
+                            "SIZE_DECREASED"
+                        };
+                        tx.execute(
+                            "INSERT INTO change_events
+                             (snap_id, prev_snap_id, entity_id, change_type, is_dir,
+                              old_parent_id, new_parent_id, old_name, new_name,
+                              old_logical_size, new_logical_size, old_alloc_size, new_alloc_size,
+                              delta_logical, delta_alloc, ext_id, confidence)
+                             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 'EXACT')",
+                            params![
+                                snap_id,
+                                prev_snap_id,
+                                dir_eid,
+                                ctype,
+                                peid,
+                                name,
+                                l,
+                                new_l,
+                                a,
+                                new_a,
+                                new_l - l,
+                                new_a - a,
+                            ],
+                        )?;
+                        events_written += 1;
+                    }
                 }
                 dirty_ancestors_updated += 1;
             }
         }
 
-        let final_logical = (prev_logical + net_total.logical).max(0);
-        let final_alloc = (prev_alloc + net_total.alloc).max(0);
-        let final_files = (prev_files + net_total.files).max(0);
-        let final_dirs = (prev_dirs + net_total.dirs).max(0);
+        let (final_logical, final_alloc, final_files, final_dirs) = if prev_logical >= i64::MAX / 2
+            || prev_alloc >= i64::MAX / 2
+        {
+            // Bug #16: recompute authoritative surviving totals using `i128` whenever previous
+            // snapshot totals may have been saturated (so deleting a small file from `i64::MAX`
+            // does not corrupt the remaining total).
+            let mut f_cnt = 0i64;
+            let mut d_cnt = 0i64;
+            let mut l_sum: i128 = 0;
+            let mut fid_alloc: HashMap<(i64, i64), i64> = HashMap::new();
+            let mut stmt = tx.prepare(
+                "SELECT e.is_dir, e.file_id_hi, e.file_id_lo, ev.logical_size, ev.alloc_size
+                 FROM entity_versions ev
+                 JOIN entities e ON e.entity_id = ev.entity_id
+                 WHERE ev.volume_id = ?1 AND ev.valid_to_seq IS NULL",
+            )?;
+            let rows = stmt.query_map(params![volume_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (is_dir, hi, lo, ls, als) = row?;
+                if is_dir {
+                    d_cnt = d_cnt.saturating_add(1);
+                } else {
+                    f_cnt = f_cnt.saturating_add(1);
+                    l_sum += ls.max(0) as i128;
+                    fid_alloc
+                        .entry((hi, lo))
+                        .and_modify(|v| *v = (*v).max(als.max(0)))
+                        .or_insert_with(|| als.max(0));
+                }
+            }
+            let a_sum: i128 = fid_alloc.values().map(|&v| v as i128).sum();
+            (
+                l_sum.clamp(0, i64::MAX as i128) as i64,
+                a_sum.clamp(0, i64::MAX as i128) as i64,
+                f_cnt,
+                d_cnt,
+            )
+        } else {
+            (
+                prev_logical.saturating_add(net_total.logical).max(0),
+                prev_alloc.saturating_add(net_total.alloc).max(0),
+                prev_files.saturating_add(net_total.files).max(0),
+                prev_dirs.saturating_add(net_total.dirs).max(0),
+            )
+        };
 
         tx.execute(
             "UPDATE snapshots
@@ -1382,6 +1788,8 @@ impl FsStore {
             items_processed: touched.len(),
             dirty_ancestors_updated,
             change_events_materialized: events_written,
+            total_files: final_files,
+            total_dirs: final_dirs,
             total_logical_bytes: final_logical,
             total_alloc_bytes: final_alloc,
         })
@@ -1604,7 +2012,7 @@ mod tests {
         let summary = store.commit_incremental_snapshot(vol, c2, &touched).unwrap();
         assert_eq!(summary.total_logical_bytes, 500);
         assert_eq!(summary.total_alloc_bytes, 4096);
-        assert_eq!(summary.change_events_materialized, 4);
+        assert_eq!(summary.change_events_materialized, 5);
 
         let (total_files, total_dirs, total_logical, total_alloc): (i64, i64, i64, i64) = store
             .conn
@@ -1696,7 +2104,7 @@ mod tests {
             next_usn: 120,
         };
         let summary = store.commit_incremental_snapshot(vol, c2, &touched).unwrap();
-        assert_eq!(summary.change_events_materialized, 4);
+        assert_eq!(summary.change_events_materialized, 5);
         assert_eq!(summary.total_logical_bytes, 777);
         assert_eq!(summary.total_alloc_bytes, 4096);
 
@@ -2228,7 +2636,7 @@ mod tests {
             touched,
             &[format!("{}/", excluded.path.replace('\\', "/"))],
             |id| excluded.resolve(id),
-        );
+        ).unwrap();
 
         assert!(filtered.iter().all(|i| i.name != "diskdrift.db-wal"));
         let moved_file = filtered.iter().find(|i| i.name == "moved_to_excluded.txt").unwrap();
@@ -2309,7 +2717,7 @@ mod tests {
             touched,
             &[excluded.path.replace('\\', "/")],
             |id| excluded.resolve(id),
-        );
+        ).unwrap();
         // All 3 items resolve under the excluded dir and have active DB entities -> all retired as deleted.
         assert_eq!(filtered.len(), 3);
         assert!(filtered.iter().all(|i| i.is_deleted));
@@ -2421,7 +2829,7 @@ mod tests {
             touched,
             std::slice::from_ref(&excluded.path),
             |id| excluded.resolve(id),
-        );
+        ).unwrap();
         assert!(
             filtered.is_empty(),
             "expected all 150-level nested excluded items to be filtered, got {}",
@@ -2523,7 +2931,7 @@ mod tests {
                 *os_calls.entry(id).or_default() += 1;
                 excluded.resolve(id)
             },
-        );
+        ).unwrap();
         // Every excluded item is dropped; only the 4 cyclic items remain unresolved.
         assert_eq!(filtered.len(), 4);
         assert_eq!(os_calls.get(&excluded.file_id).copied().unwrap_or(0), 1);
@@ -2796,7 +3204,7 @@ mod tests {
             touched,
             std::slice::from_ref(&excluded.path),
             |id| excluded.resolve(id),
-        );
+        ).unwrap();
         // `shallow_excluded.tmp` must still be excluded because fid(100) wasn't poisoned.
         assert!(
             !filtered.iter().any(|i| i.file_id == fid(88_888)),
@@ -2872,7 +3280,7 @@ mod tests {
             touched,
             std::slice::from_ref(&excluded.path),
             |id| excluded.resolve(id),
-        );
+        ).unwrap();
         assert!(!filtered.iter().any(|i| i.file_id == fid(88_888)));
         for k in 0..10i64 {
             assert!(filtered.iter().any(|i| i.file_id == fid(200_000 + k)));
@@ -3119,7 +3527,7 @@ mod tests {
                 &dup_del,
             )
             .unwrap();
-        assert_eq!(summary.change_events_materialized, 1);
+        assert_eq!(summary.change_events_materialized, 2);
         assert_eq!(summary.total_logical_bytes, 500);
         assert_eq!(summary.total_alloc_bytes, 4096);
 
@@ -3185,7 +3593,7 @@ mod tests {
             touched,
             &[format!("\\\\?\\{}\\b", excluded_parent.path)],
             |id| excluded_parent.resolve(id),
-        );
+        ).unwrap();
         assert!(
             filtered.is_empty(),
             "expected an exclude path with the \\\\?\\ prefix to match the item's plain path"
@@ -3246,7 +3654,7 @@ mod tests {
                 &same_key,
             )
             .unwrap();
-        assert_eq!(summary.change_events_materialized, 1);
+        assert_eq!(summary.change_events_materialized, 2);
         assert_eq!(summary.total_logical_bytes, 350);
 
         let inverted: i64 = store
@@ -3306,6 +3714,592 @@ mod tests {
             .unwrap();
         assert_eq!(inverted_after, 0);
 
+        drop(store);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn incremental_moved_or_deleted_dir_with_hardlink_descendant_triggers_fallback() {
+        let db_path = temp_db("dir_hl_fallback");
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+
+        let mut hl_a = file_entry(10, 2, "hl_a.bin", 4096, 4096);
+        hl_a.hard_link_count = 2;
+        let mut hl_b = file_entry(10, 3, "hl_b.bin", 4096, 4096);
+        hl_b.hard_link_count = 2;
+
+        let (vol_id, _) = store
+            .commit_full_snapshot_for_mount(
+                "E:\\",
+                "NTFS",
+                0,
+                &make_scan(vec![
+                    dir_entry(1, None, "E:\\"),
+                    dir_entry(2, Some(1), "src"),
+                    dir_entry(3, Some(1), "dst"),
+                    dir_entry(4, Some(2), "sub"),
+                    hl_a,
+                    hl_b,
+                ]),
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+
+        // Moving `src` under `dst` or `sub`? Actually moving `src` (fid 2) under `dst` (fid 3)
+        // when `src` contains `hl_a.bin` (sibling of `dst\hl_b.bin`) must trigger fallback!
+        let err = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 20,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(2),
+                    parent_file_id: Some(fid(3)),
+                    name: "src".into(),
+                    is_deleted: false,
+                    was_renamed: true,
+                    live_stat: Some(dir_entry(2, Some(3), "src")),
+                }],
+            )
+            .unwrap_err();
+        assert!(err.downcast_ref::<IncrementalFallbackRequired>().is_some());
+
+        drop(store);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn incremental_unrecognized_renamed_dir_and_stale_baseline_trigger_fallback() {
+        let db_path = temp_db("unrec_dir_and_stale");
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+
+        let (vol_id, sum) = store
+            .commit_full_snapshot_for_mount(
+                "E:\\",
+                "NTFS",
+                0,
+                &make_scan(vec![dir_entry(1, None, "E:\\")]),
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+
+        // Unrecognized directory arriving with was_renamed=true must trigger fallback.
+        let err = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 20,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(99),
+                    parent_file_id: Some(fid(1)),
+                    name: "moved_from_excluded".into(),
+                    is_deleted: false,
+                    was_renamed: true,
+                    live_stat: Some(dir_entry(99, Some(1), "moved_from_excluded")),
+                }],
+            )
+            .unwrap_err();
+        assert!(err.downcast_ref::<IncrementalFallbackRequired>().is_some());
+
+        // Stale expected_prev cursor must trigger fallback.
+        let err2 = store
+            .commit_incremental_snapshot_checked(
+                vol_id,
+                Some((
+                    sum.snap_id,
+                    UsnJournalCursor {
+                        journal_id: 1,
+                        next_usn: 999,
+                    },
+                )),
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 1000,
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err2.downcast_ref::<IncrementalFallbackRequired>().is_some());
+
+        drop(store);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn incremental_ancestor_dir_change_events_stay_in_sync() {
+        let db_path = temp_db("anc_events");
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+
+        let (vol_id, _) = store
+            .commit_full_snapshot_for_mount(
+                "E:\\",
+                "NTFS",
+                0,
+                &make_scan(vec![
+                    dir_entry(1, None, "E:\\"),
+                    dir_entry(2, Some(1), "logs"),
+                ]),
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+
+        let summary = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 20,
+                },
+                &[
+                    UsnTouchedItem {
+                        file_id: fid(3),
+                        parent_file_id: Some(fid(2)),
+                        name: "new_sub".into(),
+                        is_deleted: false,
+                        was_renamed: false,
+                        live_stat: Some(dir_entry(3, Some(2), "new_sub")),
+                    },
+                    UsnTouchedItem {
+                        file_id: fid(4),
+                        parent_file_id: Some(fid(3)),
+                        name: "big.log".into(),
+                        is_deleted: false,
+                        was_renamed: false,
+                        live_stat: Some(file_entry(4, 3, "big.log", 1_000_000, 1_000_000)),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let events = store
+            .query_change_events(summary.snap_id, None, 0, 20, 0)
+            .unwrap();
+        let new_sub_ev = events
+            .iter()
+            .find(|e| e.new_name.as_deref() == Some("new_sub"))
+            .unwrap();
+        assert_eq!(new_sub_ev.delta_alloc, 1_000_000);
+        let logs_ev = events
+            .iter()
+            .find(|e| e.new_name.as_deref() == Some("logs"))
+            .unwrap();
+        assert_eq!(logs_ev.change_type, "SIZE_INCREASED");
+        assert_eq!(logs_ev.delta_alloc, 1_000_000);
+
+        drop(store);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn incremental_round2_guards_reparse_unresolved_parent_partial_move_and_dir_reclassify() {
+        let db_path = temp_db("inc_round2");
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+
+        let mut reparse_dir = dir_entry(2, Some(1), "junction");
+        reparse_dir.reparse_tag = 0xA000_0003;
+        let sub_dir = dir_entry(3, Some(1), "sub");
+        let sub_file = file_entry(4, 3, "tracked.bin", 100, 100);
+
+        let (vol_id, _) = store
+            .commit_full_snapshot_for_mount(
+                "E:\\",
+                "NTFS",
+                0,
+                &make_scan(vec![
+                    dir_entry(1, None, "E:\\"),
+                    reparse_dir.clone(),
+                    sub_dir.clone(),
+                    sub_file.clone(),
+                ]),
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+
+        // Bug #8: child under a reparse directory must fall back.
+        let err_reparse = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 20,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(5),
+                    parent_file_id: Some(fid(2)),
+                    name: "under_junction.txt".into(),
+                    is_deleted: false,
+                    was_renamed: false,
+                    live_stat: Some(file_entry(5, 2, "under_junction.txt", 10, 10)),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_reparse.downcast_ref::<IncrementalFallbackRequired>().is_some());
+
+        // Bug #9: deletion supplying an unknown/excluded parent_file_id must fall back.
+        let err_del_parent = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 21,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(4),
+                    parent_file_id: Some(fid(9999)),
+                    name: "tracked.bin".into(),
+                    is_deleted: true,
+                    was_renamed: false,
+                    live_stat: None,
+                }],
+            )
+            .unwrap_err();
+        assert!(err_del_parent.downcast_ref::<IncrementalFallbackRequired>().is_some());
+
+        // Bug #11: directory whose mtime changed AND child file grew in the same batch must
+        // reclassify the directory's event from MODIFIED_META to SIZE_INCREASED.
+        let mut sub_meta_changed = sub_dir.clone();
+        sub_meta_changed.mtime_ns = 9999;
+        let sub_file_grown = file_entry(4, 3, "tracked.bin", 300, 300);
+        let summary = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 22,
+                },
+                &[
+                    UsnTouchedItem {
+                        file_id: fid(3),
+                        parent_file_id: Some(fid(1)),
+                        name: "sub".into(),
+                        is_deleted: false,
+                        was_renamed: false,
+                        live_stat: Some(sub_meta_changed),
+                    },
+                    UsnTouchedItem {
+                        file_id: fid(4),
+                        parent_file_id: Some(fid(3)),
+                        name: "tracked.bin".into(),
+                        is_deleted: false,
+                        was_renamed: false,
+                        live_stat: Some(sub_file_grown),
+                    },
+                ],
+            )
+            .unwrap();
+        let events = store
+            .query_change_events(summary.snap_id, None, 0, 20, 0)
+            .unwrap();
+        let sub_ev = events
+            .iter()
+            .find(|e| e.new_name.as_deref() == Some("sub"))
+            .unwrap();
+        assert_eq!(sub_ev.change_type, "SIZE_INCREASED");
+        assert_eq!(sub_ev.delta_alloc, 200);
+
+        // Bug #12: moving a partial directory triggers fallback so ancestor completeness is recomputed.
+        let partial_scan = diskdrift_platform::ScanOutput {
+            entries: vec![
+                dir_entry(1, None, "E:\\"),
+                dir_entry(10, Some(1), "parent_a"),
+                dir_entry(11, Some(1), "parent_b"),
+                dir_entry(12, Some(10), "locked"),
+            ],
+            errors: vec![diskdrift_platform::ScanErrorRecord {
+                path: "E:\\parent_a\\locked".into(),
+                os_error_code: 5,
+                message: "Access is denied".into(),
+                dir_file_id: Some(fid(12)),
+            }],
+            stats: diskdrift_platform::ScanStats {
+                files_scanned: 0,
+                dirs_scanned: 4,
+                access_denied: 1,
+                ..Default::default()
+            },
+            cancelled: false,
+        };
+        let (vol_id2, _) = store
+            .commit_full_snapshot_for_mount(
+                "F:\\",
+                "NTFS",
+                0,
+                &partial_scan,
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 2,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+        let err_partial_move = store
+            .commit_incremental_snapshot(
+                vol_id2,
+                UsnJournalCursor {
+                    journal_id: 2,
+                    next_usn: 20,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(12),
+                    parent_file_id: Some(fid(11)),
+                    name: "locked".into(),
+                    is_deleted: false,
+                    was_renamed: true,
+                    live_stat: Some(dir_entry(12, Some(11), "locked")),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_partial_move
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+
+        drop(store);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn incremental_round3_duplicate_path_and_dir_delete_guards() {
+        let db_path = temp_db("inc_round3");
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+
+        let (vol_id, _) = store
+            .commit_full_snapshot_for_mount(
+                "E:\\",
+                "NTFS",
+                0,
+                &make_scan(vec![
+                    dir_entry(1, None, "E:\\"),
+                    dir_entry(2, Some(1), "empty_dir"),
+                    file_entry(3, 1, "dup.txt", 10, 10),
+                ]),
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+
+        // Bug #1: incomplete replacement creating another file at same (parent, name) falls back.
+        let err_dup = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 20,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(4),
+                    parent_file_id: Some(fid(1)),
+                    name: "dup.txt".into(),
+                    is_deleted: false,
+                    was_renamed: false,
+                    live_stat: Some(file_entry(4, 1, "dup.txt", 110, 110)),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_dup.downcast_ref::<IncrementalFallbackRequired>().is_some());
+
+        // Bug #2: directory deletion with mismatched parent_file_id or wrong name falls back.
+        let err_dir_del = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 21,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(2),
+                    parent_file_id: Some(fid(999)),
+                    name: "wrong_name".into(),
+                    is_deleted: true,
+                    was_renamed: false,
+                    live_stat: None,
+                }],
+            )
+            .unwrap_err();
+        assert!(err_dir_del
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+
+        // Bug #4: live rootless item triggers fallback.
+        let err_rootless = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 22,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(50),
+                    parent_file_id: None,
+                    name: "orphan.txt".into(),
+                    is_deleted: false,
+                    was_renamed: false,
+                    live_stat: Some(file_entry(50, 1, "orphan.txt", 10, 10)),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_rootless
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+
+        // Bug #10: malformed live record (`is_deleted: false, live_stat: None`) triggers fallback.
+        let err_malformed = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 23,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(51),
+                    parent_file_id: Some(fid(1)),
+                    name: "ghost.txt".into(),
+                    is_deleted: false,
+                    was_renamed: false,
+                    live_stat: None,
+                }],
+            )
+            .unwrap_err();
+        assert!(err_malformed
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+
+        // Bug #6: Unicode-equivalent incremental collision (`Ä.txt` + `ä.txt`) triggers fallback.
+        let err_unicode_dup = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 24,
+                },
+                &[
+                    UsnTouchedItem {
+                        file_id: fid(60),
+                        parent_file_id: Some(fid(1)),
+                        name: "Ä.txt".into(),
+                        is_deleted: false,
+                        was_renamed: false,
+                        live_stat: Some(file_entry(60, 1, "Ä.txt", 10, 10)),
+                    },
+                    UsnTouchedItem {
+                        file_id: fid(61),
+                        parent_file_id: Some(fid(1)),
+                        name: "ä.txt".into(),
+                        is_deleted: false,
+                        was_renamed: false,
+                        live_stat: Some(file_entry(61, 1, "ä.txt", 10, 10)),
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(err_unicode_dup
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+
+        // Bug #5: renaming a tracked directory over (or out of) an exclusion boundary triggers fallback.
+        let err_ex_boundary = store
+            .filter_excluded_usn_items(
+                vol_id,
+                vec![UsnTouchedItem {
+                    file_id: fid(2),
+                    parent_file_id: Some(fid(1)),
+                    name: "A".into(),
+                    is_deleted: false,
+                    was_renamed: true,
+                    live_stat: Some(dir_entry(2, Some(1), "A")),
+                }],
+                &["E:\\A\\skip".to_string()],
+                |_| None,
+            )
+            .unwrap_err();
+        assert!(err_ex_boundary
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+        let err_ex_reverse = store
+            .filter_excluded_usn_items(
+                vol_id,
+                vec![UsnTouchedItem {
+                    file_id: fid(2),
+                    parent_file_id: Some(fid(1)),
+                    name: "other_dir".into(),
+                    is_deleted: false,
+                    was_renamed: true,
+                    live_stat: Some(dir_entry(2, Some(1), "other_dir")),
+                }],
+                &["E:\\empty_dir\\skip".to_string()],
+                |_| None,
+            )
+            .unwrap_err();
+        assert!(err_ex_reverse
+            .downcast_ref::<IncrementalFallbackRequired>()
+            .is_some());
+
+        drop(store);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn incremental_saturated_subtraction_recomputes_accurately_without_underflow() {
+        let db_path = temp_db("sat_sub");
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+        let (vol_id, _) = store
+            .commit_full_snapshot_for_mount(
+                "E:\\",
+                "NTFS",
+                0,
+                &make_scan(vec![
+                    dir_entry(1, None, "E:\\"),
+                    file_entry(2, 1, "huge.bin", i64::MAX, i64::MAX),
+                    file_entry(3, 1, "small.bin", 5, 5),
+                ]),
+                &DiffConfig::default(),
+                Some(UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 10,
+                }),
+            )
+            .unwrap();
+        let sum = store
+            .commit_incremental_snapshot(
+                vol_id,
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 20,
+                },
+                &[UsnTouchedItem {
+                    file_id: fid(3),
+                    parent_file_id: Some(fid(1)),
+                    name: "small.bin".into(),
+                    is_deleted: true,
+                    was_renamed: false,
+                    live_stat: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(sum.total_logical_bytes, i64::MAX);
+        assert_eq!(sum.total_alloc_bytes, i64::MAX);
         drop(store);
         cleanup_db(&db_path);
     }

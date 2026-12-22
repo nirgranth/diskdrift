@@ -52,6 +52,8 @@ pub struct ScanStats {
     pub total_logical_bytes: u64,
     pub total_alloc_bytes: u64,
     pub elapsed: Duration,
+    /// Verified volume serial observed when scanning started (`None` on POSIX or unavailable).
+    pub volume_serial: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -304,48 +306,290 @@ fn is_globalroot_volume_root(s: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Snapshot of an open file handle's identity and timestamps for race-free hash validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenFileIdentity {
+    pub file_id: Option<FileId128>,
+    pub len: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// Queries the open file handle's filesystem identity, byte length, and timestamps without
+/// re-resolving its path.
+#[cfg(windows)]
+pub fn query_open_file_identity(file: &std::fs::File) -> std::io::Result<OpenFileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    let meta = file.metadata()?;
+    let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle() as _);
+    let (file_id, mtime_ns, ctime_ns) = unsafe { windows_scan::query_open_file_times_and_id(handle) };
+    Ok(OpenFileIdentity {
+        file_id,
+        len: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        mtime_ns,
+        ctime_ns,
+    })
+}
+
+/// Queries the open file handle's filesystem identity, byte length, and timestamps without
+/// re-resolving its path.
+#[cfg(not(windows))]
+pub fn query_open_file_identity(file: &std::fs::File) -> std::io::Result<OpenFileIdentity> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let (file_id, mtime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            Some(FileId128 {
+                hi: meta.dev() as i64,
+                lo: meta.ino() as i64,
+            }),
+            meta.mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(meta.mtime_nsec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (file_id, mtime_ns) = {
+        let m = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        (None, m)
+    };
+    let ctime_ns = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    Ok(OpenFileIdentity {
+        file_id,
+        len: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        mtime_ns,
+        ctime_ns,
+    })
+}
+
+/// Queries the OS hard-link count for an existing path without altering file contents.
+/// Returns `None` if metadata cannot be retrieved (e.g. missing or synthetic path).
+#[cfg(windows)]
+pub fn query_path_link_count(path: &Path) -> Option<u32> {
+    windows_scan::query_path_link_count(path)
+}
+
+/// Queries the OS hard-link count for an existing path without following symlinks.
+#[cfg(not(windows))]
+pub fn query_path_link_count(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| m.nlink().max(1) as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Metadata identifying a volume/filesystem on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeIdentity {
+    /// Persistent Windows volume GUID path (e.g. `\\?\Volume{...}\`), when available.
+    pub volume_guid_name: Option<String>,
+    /// Filesystem serial number reported by the OS (0 if unavailable).
+    pub serial: u32,
+    /// Filesystem name (e.g. `NTFS`, `exFAT`, or `UNKNOWN_FS_TYPE`).
+    pub fs_type: String,
+}
+
+/// Queries the volume GUID name, serial number, and filesystem type containing `path`.
+#[cfg(windows)]
+pub fn query_volume_identity(path: &Path) -> VolumeIdentity {
+    windows_scan::query_volume_identity(path)
+}
+
+/// Volume identity lookup is only implemented on Windows.
+#[cfg(not(windows))]
+pub fn query_volume_identity(_path: &Path) -> VolumeIdentity {
+    VolumeIdentity {
+        volume_guid_name: None,
+        serial: 0,
+        fs_type: UNKNOWN_FS_TYPE.to_string(),
+    }
+}
+
+/// Resolves `.` and `..` segments in an ordinary Windows drive or UNC path without
+/// touching device namespaces (`\\.\`, `\\./`), `\\?\Volume{...}`, or `\\?\GLOBALROOT\...`.
+/// Preserves leading/trailing whitespace in path components untouched.
+pub fn normalize_lexical_windows(path: &str) -> String {
+    if path.starts_with("\\\\.\\")
+        || path.starts_with("\\\\./")
+        || is_volume_guid_root(path)
+        || path
+            .get(..14)
+            .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\globalroot"))
+    {
+        return path.to_string();
+    }
+
+    let (prefix_ext, body) = if path
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\unc\\"))
+    {
+        ("\\\\?\\UNC\\", format!("\\\\{}", &path[8..]))
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        let rb = rest.as_bytes();
+        if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+            ("\\\\?\\", rest.to_string())
+        } else {
+            return path.to_string();
+        }
+    } else {
+        ("", path.to_string())
+    };
+
+    let slash_norm = body.replace('/', "\\");
+    let trailing_slash = slash_norm.ends_with('\\');
+    if let Some(unc_rest) = slash_norm.strip_prefix("\\\\") {
+        let mut parts = unc_rest.split('\\').filter(|s| !s.is_empty());
+        let Some(server) = parts.next() else {
+            return path.to_string();
+        };
+        let Some(share) = parts.next() else {
+            return path.to_string();
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in parts {
+            match seg {
+                "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                s => stack.push(s),
+            }
+        }
+        let base = if prefix_ext.is_empty() {
+            format!("\\\\{}\\{}", server, share)
+        } else {
+            format!("{}{}\\{}", prefix_ext, server, share)
+        };
+        let mut out = if stack.is_empty() {
+            base
+        } else {
+            format!("{}\\{}", base, stack.join("\\"))
+        };
+        if trailing_slash && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out
+    } else {
+        let b = slash_norm.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            let mut stack: Vec<&str> = Vec::new();
+            for seg in slash_norm[3..].split('\\').filter(|s| !s.is_empty()) {
+                match seg {
+                    "." => {}
+                    ".." => {
+                        stack.pop();
+                    }
+                    s => stack.push(s),
+                }
+            }
+            let mut out = if stack.is_empty() {
+                format!("{}{}\\", prefix_ext, &slash_norm[..2])
+            } else {
+                format!("{}{}\\{}", prefix_ext, &slash_norm[..2], stack.join("\\"))
+            };
+            if trailing_slash && !out.ends_with('\\') {
+                out.push('\\');
+            }
+            out
+        } else {
+            path.to_string()
+        }
+    }
+}
+
+/// Resolves `.` and `..` segments in a POSIX path while preserving a leading `/`.
+pub fn normalize_lexical_posix(path: &str) -> String {
+    if !path.starts_with('/') {
+        return path.to_string();
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        match seg {
+            "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
 /// Converts a plain Windows path to an extended-length `\\?\` path when needed
 /// to bypass Win32 `MAX_PATH` (260-char) limits. Preserves `\\.\` / `\\./` device
-/// namespace paths untouched, avoids lossy reconstruction when no rewrite is needed,
-/// and normalizes `/` -> `\` across UNC / `\\?\UNC\` paths.
+/// namespace paths untouched, resolves `.`/`..` components before prepending `\\?\`,
+/// avoids lossy reconstruction when no rewrite is needed, and normalizes `/` -> `\`.
 pub fn to_win32_long_path(path: &Path) -> std::path::PathBuf {
     let raw = path.to_string_lossy();
     // Device namespace paths (`\\.\PhysicalDrive0`, `\\.\C:`, `\\./...`) must never be rewritten.
     if raw.starts_with("\\\\.\\") || raw.starts_with("\\\\./") {
         return path.to_path_buf();
     }
-    if raw
+    let lexical = normalize_lexical_windows(&raw);
+    if lexical != raw && !lexical.starts_with("\\\\?\\") && lexical.len() < 248 {
+        // Check if lexical normalization removed dots/slashes that need to be preserved cleanly
+    }
+    if lexical
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\unc\\"))
     {
-        let rest = &raw[8..];
-        if raw.starts_with("\\\\?\\UNC\\") && !rest.contains('/') {
+        let rest = &lexical[8..];
+        if raw.starts_with("\\\\?\\UNC\\") && !rest.contains('/') && lexical == raw {
             return path.to_path_buf();
         }
         return std::path::PathBuf::from(format!("\\\\?\\UNC\\{}", rest.replace('/', "\\")));
     }
-    if raw.starts_with("\\\\?\\") {
-        return path.to_path_buf();
+    if lexical.starts_with("\\\\?\\") {
+        if lexical == raw {
+            return path.to_path_buf();
+        }
+        return std::path::PathBuf::from(lexical);
     }
-    if let Some(rest) = raw.strip_prefix("\\\\") {
-        if raw.len() < 248 && !rest.contains('/') {
+    if let Some(rest) = lexical.strip_prefix("\\\\") {
+        if lexical.len() < 248 && !rest.contains('/') && lexical == raw {
             return path.to_path_buf();
         }
         let norm_rest = rest.replace('/', "\\");
-        if raw.len() >= 248 {
+        if lexical.len() >= 248 {
             return std::path::PathBuf::from(format!("\\\\?\\UNC\\{}", norm_rest));
         }
         return std::path::PathBuf::from(format!("\\\\{}", norm_rest));
     }
-    if raw.len() < 248 {
-        return path.to_path_buf();
+    if lexical.len() < 248 {
+        if lexical == raw {
+            return path.to_path_buf();
+        }
+        return std::path::PathBuf::from(lexical);
     }
-    if raw.len() >= 3
-        && raw.as_bytes()[0].is_ascii_alphabetic()
-        && raw.as_bytes()[1] == b':'
-        && matches!(raw.as_bytes()[2], b'\\' | b'/')
+    if lexical.len() >= 3
+        && lexical.as_bytes()[0].is_ascii_alphabetic()
+        && lexical.as_bytes()[1] == b':'
+        && matches!(lexical.as_bytes()[2], b'\\' | b'/')
     {
-        std::path::PathBuf::from(format!("\\\\?\\{}", raw.replace('/', "\\")))
+        std::path::PathBuf::from(format!("\\\\?\\{}", lexical.replace('/', "\\")))
     } else {
         path.to_path_buf()
     }
@@ -353,12 +597,14 @@ pub fn to_win32_long_path(path: &Path) -> std::path::PathBuf {
 
 /// Normalizes a scan root string:
 /// - `\\?\C:\`, `\\?\c:`, `c:/`, `C:` -> `C:\`
+/// - Resolves `.` and `..` segments in ordinary drive and UNC paths
 /// - `\\?\UNC\server\share\dir\` -> `\\server\share\dir`
 /// - `\\?\Volume{GUID}` / `\\?\Volume{GUID}\` -> preserves mandatory trailing `\`
 /// - `\\?\GLOBALROOT\Device\HarddiskVolume1\` -> preserves mandatory trailing `\`
 pub fn normalize_root_path(root: &str) -> String {
     let stripped = strip_extended_prefix(root.trim());
-    let trimmed = stripped.trim();
+    let lexical = normalize_lexical_windows(stripped.trim());
+    let trimmed = lexical.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return format!("{}\\", trimmed.to_ascii_uppercase());
@@ -378,11 +624,33 @@ pub fn normalize_root_path(root: &str) -> String {
         return format!("{}\\", trimmed.trim_end_matches(['\\', '/']));
     }
     let clean = trimmed.trim_end_matches(['\\', '/']);
-    if clean.is_empty() {
+    let out = if clean.is_empty() {
         trimmed.to_string()
     } else {
         clean.to_string()
+    };
+    #[cfg(not(windows))]
+    if out.starts_with('/') {
+        return normalize_lexical_posix(&out);
     }
+    out
+}
+
+/// Resolves a user-supplied root path to a normalized absolute path when it is relative
+/// (e.g. `.` or `.\sub`), while preserving drive-letter shorthands like `D:` -> `D:\`.
+pub fn normalize_user_scan_root(root: &str) -> String {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let is_drive_only = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !is_drive_only && Path::new(trimmed).is_relative() {
+        if let Ok(abs) = std::path::absolute(trimmed) {
+            return normalize_root_path(&abs.to_string_lossy());
+        }
+    }
+    normalize_root_path(trimmed)
 }
 
 /// Returns the uppercase ASCII drive letter if `root` refers to a drive-letter path
@@ -401,30 +669,50 @@ pub fn drive_letter_of_path(root: &str) -> Option<char> {
     }
 }
 
+/// 1-to-1 Unicode case folding for Windows paths (`Ü` -> `ü`, `É` -> `é`, `Σ`/`ς` -> `σ`,
+/// `ẞ` -> `ß`) without expanding `ß` into `"ss"`.
+pub fn unicode_fold_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let mut upper = c.to_uppercase();
+        if let (Some(u), None) = (upper.next(), upper.next()) {
+            for l in u.to_lowercase() {
+                out.push(l);
+            }
+        } else {
+            for l in c.to_lowercase() {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
 pub fn normalize_exclude_path_windows(ex: &str) -> String {
-    strip_extended_prefix(ex.trim())
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let stripped = strip_extended_prefix(ex.trim());
+    let norm = normalize_lexical_windows(&stripped).replace('/', "\\");
+    unicode_fold_path(norm.trim_end_matches('\\'))
 }
 
 pub fn normalize_match_path_windows(path: &str) -> String {
-    strip_extended_prefix(path.trim())
-        .replace('/', "\\")
-        .to_ascii_lowercase()
+    let stripped = strip_extended_prefix(path);
+    let norm = normalize_lexical_windows(&stripped).replace('/', "\\");
+    unicode_fold_path(&norm)
 }
 
 pub fn normalize_exclude_path_posix(ex: &str) -> String {
     let trimmed = ex.trim();
-    let stripped = trimmed.trim_end_matches('/');
-    if stripped.is_empty() && trimmed.starts_with('/') {
-        return "/".to_string();
+    if trimmed.starts_with('/') {
+        return normalize_lexical_posix(trimmed);
     }
-    stripped.to_string()
+    trimmed.trim_end_matches('/').to_string()
 }
 
 pub fn normalize_match_path_posix(path: &str) -> String {
-    path.trim().to_string()
+    if path.starts_with('/') {
+        return normalize_lexical_posix(path);
+    }
+    path.to_string()
 }
 
 pub fn is_path_excluded_windows(path: &str, excludes_norm: &[String]) -> bool {
@@ -656,5 +944,34 @@ mod path_helper_tests {
         assert_eq!(drive_letter_of_path("\\\\?\\Volume{abcd}\\"), None);
         assert_eq!(drive_letter_of_path("\\\\?\\UNC\\server\\share"), None);
         assert_eq!(drive_letter_of_path("\\\\?\\GLOBALROOT\\Device\\X"), None);
+        assert_eq!(normalize_user_scan_root("d:"), "D:\\");
+        assert_eq!(normalize_user_scan_root(""), "");
+        assert!(!Path::new(&normalize_user_scan_root(".")).is_relative());
+        assert_eq!(
+            normalize_root_path("C:\\Data\\..\\Cache\\DiskDrift\\"),
+            "C:\\Cache\\DiskDrift"
+        );
+        assert_eq!(
+            normalize_exclude_path_windows("C:\\Data\\..\\Cache\\DiskDrift"),
+            "c:\\cache\\diskdrift"
+        );
+        assert!(is_path_excluded_windows(
+            "C:\\Data\\..\\Cache\\DiskDrift\\diskdrift.db",
+            &[normalize_exclude_path_windows("C:\\Cache\\DiskDrift")]
+        ));
+        // Filenames with trailing spaces must stay intact through to_win32_long_path!
+        let trailing_space = Path::new("\\\\?\\E:\\test ");
+        assert_eq!(to_win32_long_path(trailing_space), trailing_space);
+        assert_eq!(normalize_match_path_windows("E:\\test "), "e:\\test ");
+
+        // Non-ASCII Windows exclusion matching must fold Unicode characters (`Ümit` vs `ümit`, `CAFÉ` vs `café`).
+        let unicode_ex = vec![
+            normalize_exclude_path_windows("C:\\Users\\Ümit\\AppData\\Local\\DiskDrift\\"),
+            normalize_exclude_path_windows("C:\\CAFÉ"),
+        ];
+        assert!(is_path_excluded_windows("c:\\users\\ümit\\appdata\\local\\diskdrift\\diskdrift.db", &unicode_ex));
+        assert!(has_child_exclude_windows("c:\\users\\ümit\\appdata\\local", &unicode_ex));
+        assert!(is_path_excluded_windows("C:\\café\\sub", &unicode_ex));
+        assert!(!is_path_excluded_windows("C:\\Straße\\a", &[normalize_exclude_path_windows("C:\\strasse")]));
     }
 }

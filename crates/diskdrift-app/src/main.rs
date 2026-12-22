@@ -2,15 +2,19 @@
 
 use diskdrift_diff::DiffConfig;
 use diskdrift_platform::usn_incremental::{
-    query_current_usn_cursor, read_usn_delta, resolve_path_by_file_id, UsnIncrementalOutcome,
+    query_current_usn_cursor, read_usn_delta_with_control, resolve_path_by_file_id,
+    UsnIncrementalOutcome,
 };
 use diskdrift_platform::{
     default_scanner, drive_letter_of_path as drive_letter_of,
-    list_system_drives as platform_list_drives, normalize_root_path as normalize_root_str,
+    list_system_drives as platform_list_drives, normalize_user_scan_root, to_win32_long_path,
     volume_fs_type, ScanConfig, ScanControl, SystemDriveInfo,
 };
 use diskdrift_store::queries::{HeatmapNode, SnapshotTimelinePoint, VolumeSummary};
-use diskdrift_store::{CategoryGrowthRow, CommitSummary, DeleteSnapshotSummary, DiffRow, FsStore, TreemapNode};
+use diskdrift_store::{
+    CategoryGrowthRow, CommitSummary, DeleteSnapshotSummary, DiffPage, DiffRow, FsStore,
+    TreemapNode,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,6 +217,40 @@ async fn diff_snapshots(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn query_diff_events(
+    state: State<'_, AppState>,
+    volume_id: i64,
+    seq_a: i64,
+    seq_b: i64,
+    search: Option<String>,
+    change_type: Option<String>,
+    sort_by: Option<String>,
+    limit: i64,
+    offset: i64,
+) -> Result<DiffPage, String> {
+    let store_arc = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store_arc
+            .lock()
+            .unwrap()
+            .query_diff_events(
+                volume_id,
+                seq_a,
+                seq_b,
+                search.as_deref(),
+                change_type.as_deref(),
+                sort_by.as_deref().unwrap_or("absDelta"),
+                limit,
+                offset,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn get_category_growth(
     state: State<'_, AppState>,
     snap_id: i64,
@@ -266,6 +304,70 @@ async fn reconstruct_path(
     .map_err(|e| e.to_string())?
 }
 
+struct EmitterGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EmitterGuard {
+    fn stop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for EmitterGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn start_progress_emitter(
+    control: &Arc<ScanControl>,
+    on_event: &Channel<ScanProgressEvent>,
+    started: Instant,
+) -> EmitterGuard {
+    let done = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let ctrl_progress = Arc::clone(control);
+    let ch_progress = on_event.clone();
+    let handle = std::thread::spawn(move || {
+        let mut last_paused = ctrl_progress.is_paused();
+        while !done_clone.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(120));
+            if done_clone.load(Ordering::Acquire) {
+                break;
+            }
+            let snap = ctrl_progress.progress_snapshot();
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let total_items = snap.files_scanned + snap.dirs_scanned;
+            let items_per_sec = total_items
+                .saturating_mul(1000)
+                .checked_div(elapsed_ms)
+                .unwrap_or(0);
+            if snap.paused != last_paused || total_items > 0 || snap.paused {
+                last_paused = snap.paused;
+                let _ = ch_progress.send(ScanProgressEvent::Progress {
+                    files_scanned: snap.files_scanned,
+                    dirs_scanned: snap.dirs_scanned,
+                    access_denied: snap.access_denied,
+                    total_alloc_bytes: snap.total_alloc_bytes,
+                    current_dir: snap.current_dir,
+                    elapsed_ms,
+                    items_per_sec,
+                    paused: snap.paused,
+                });
+            }
+        }
+    });
+    EmitterGuard {
+        done,
+        handle: Some(handle),
+    }
+}
+
 #[tauri::command]
 async fn start_scan(
     state: State<'_, AppState>,
@@ -274,13 +376,9 @@ async fn start_scan(
     force_full: Option<bool>,
     on_event: Channel<ScanProgressEvent>,
 ) -> Result<Option<CommitSummary>, String> {
-    let norm_root = normalize_root_str(&root);
-    let root_check = PathBuf::from(&norm_root);
-    let exists = tauri::async_runtime::spawn_blocking(move || root_check.exists())
-        .await
-        .map_err(|e| e.to_string())?;
-    if !exists {
-        let msg = format!("Path does not exist or is inaccessible: {}", norm_root);
+    let norm_root = normalize_user_scan_root(&root);
+    if norm_root.is_empty() {
+        let msg = "Scan path cannot be empty.".to_string();
         let _ = on_event.send(ScanProgressEvent::Error { message: msg.clone() });
         return Err(msg);
     }
@@ -299,22 +397,50 @@ async fn start_scan(
     let active_guard = ActiveControlGuard {
         slot: &state.active_control,
     };
+
+    let root_check = PathBuf::from(&norm_root);
+    let root_check_res = tauri::async_runtime::spawn_blocking(move || {
+        let p = to_win32_long_path(&root_check);
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(format!("Scan path is not a directory: {}", root_check.display())),
+            Err(_) => Err(format!(
+                "Path does not exist or is inaccessible: {}",
+                root_check.display()
+            )),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if control.is_cancelled() {
+        drop(active_guard);
+        let _ = on_event.send(ScanProgressEvent::Cancelled);
+        return Ok(None);
+    }
+    if let Err(msg) = root_check_res {
+        drop(active_guard);
+        let _ = on_event.send(ScanProgressEvent::Error { message: msg.clone() });
+        return Err(msg);
+    }
+
     let _ = on_event.send(ScanProgressEvent::Started {
         root: norm_root.clone(),
     });
+    let scan_started = Instant::now();
+    let mut emitter_guard = start_progress_emitter(&control, &on_event, scan_started);
 
     let drive_letter = drive_letter_of(&norm_root);
     let is_drive_root = norm_root.len() == 3 && drive_letter.is_some();
     let store_arc_pre = Arc::clone(&state.store);
     let norm_root_pre = norm_root.clone();
     let (vol_id_opt, last_usn, fs_type, total_bytes) =
-        tauri::async_runtime::spawn_blocking(move || {
+        match tauri::async_runtime::spawn_blocking(move || {
             let fs_type = volume_fs_type(Path::new(&norm_root_pre));
             // Only whole drives have a total size; 0 means "not measured" for custom folders.
             let total_bytes = platform_list_drives()
                 .into_iter()
                 .find(|d| d.mount_point.eq_ignore_ascii_case(&norm_root_pre))
-                .map(|d| d.total_bytes as i64)
+                .map(|d| i64::try_from(d.total_bytes).unwrap_or(i64::MAX))
                 .unwrap_or(0);
 
             let store = store_arc_pre.lock().unwrap();
@@ -328,75 +454,214 @@ async fn start_scan(
             Ok::<_, String>((vid_opt, state_opt, fs_type, total_bytes))
         })
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                emitter_guard.stop();
+                drop(active_guard);
+                let _ = on_event.send(ScanProgressEvent::Error {
+                    message: msg.clone(),
+                });
+                return Err(msg);
+            }
+        };
+
+    if control.wait_if_paused_or_cancelled() {
+        emitter_guard.stop();
+        drop(active_guard);
+        let _ = on_event.send(ScanProgressEvent::Cancelled);
+        return Ok(None);
+    }
 
     if !force_full.unwrap_or(true) && is_drive_root {
         if let (Some(dl), Some(vol_id), Some(prev)) = (drive_letter, vol_id_opt, last_usn) {
             if let Some(cursor) = prev.cursor {
                 if prev.consecutive_incrementals < 10 {
                     let incremental_started = Instant::now();
-                    let outcome =
-                        tauri::async_runtime::spawn_blocking(move || read_usn_delta(dl, cursor))
+                    let ctrl_inc = Arc::clone(&control);
+                    let outcome = match tauri::async_runtime::spawn_blocking(move || {
+                        read_usn_delta_with_control(dl, cursor, Some(&ctrl_inc))
+                    })
+                    .await
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            emitter_guard.stop();
+                            drop(active_guard);
+                            let msg = e.to_string();
+                            let _ = on_event.send(ScanProgressEvent::Error {
+                                message: msg.clone(),
+                            });
+                            return Err(msg);
+                        }
+                    };
+                    match outcome {
+                        UsnIncrementalOutcome::Cancelled => {
+                            emitter_guard.stop();
+                            drop(active_guard);
+                            let _ = on_event.send(ScanProgressEvent::Cancelled);
+                            return Ok(None);
+                        }
+                        UsnIncrementalOutcome::Delta {
+                            new_cursor,
+                            touched,
+                            ..
+                        } => {
+                            if control.wait_if_paused_or_cancelled() {
+                                emitter_guard.stop();
+                                drop(active_guard);
+                                let _ = on_event.send(ScanProgressEvent::Cancelled);
+                                return Ok(None);
+                            }
+                            enum FilterStepOutcome {
+                                Cancelled,
+                                Fallback,
+                                Filtered(Vec<diskdrift_platform::usn_incremental::UsnTouchedItem>),
+                            }
+                            let store_arc = Arc::clone(&state.store);
+                            let exclude_dirs_inc = state.exclude_dirs.clone();
+                            let ctrl_filter = Arc::clone(&control);
+                            let filter_res = match tauri::async_runtime::spawn_blocking(move || {
+                                if ctrl_filter.wait_if_paused_or_cancelled() {
+                                    return Ok::<_, anyhow::Error>(FilterStepOutcome::Cancelled);
+                                }
+                                let filtered = {
+                                    let store = store_arc.lock().unwrap();
+                                    match store.filter_excluded_usn_items(
+                                        vol_id,
+                                        touched,
+                                        &exclude_dirs_inc,
+                                        |fid| resolve_path_by_file_id(dl, fid),
+                                    ) {
+                                        Ok(items) => items,
+                                        Err(e)
+                                            if e.downcast_ref::<diskdrift_store::incremental::IncrementalFallbackRequired>()
+                                                .is_some() =>
+                                        {
+                                            return Ok(FilterStepOutcome::Fallback);
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                };
+                                if ctrl_filter.wait_if_paused_or_cancelled() {
+                                    return Ok(FilterStepOutcome::Cancelled);
+                                }
+                                Ok(FilterStepOutcome::Filtered(filtered))
+                            })
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    emitter_guard.stop();
+                                    drop(active_guard);
+                                    let msg = e.to_string();
+                                    let _ = on_event.send(ScanProgressEvent::Error {
+                                        message: msg.clone(),
+                                    });
+                                    return Err(msg);
+                                }
+                            };
+
+                            let mut filtered_items = None;
+                            match filter_res {
+                                Ok(FilterStepOutcome::Cancelled) => {
+                                    emitter_guard.stop();
+                                    drop(active_guard);
+                                    let _ = on_event.send(ScanProgressEvent::Cancelled);
+                                    return Ok(None);
+                                }
+                                Ok(FilterStepOutcome::Fallback) => {}
+                                Ok(FilterStepOutcome::Filtered(items)) => {
+                                    filtered_items = Some(items);
+                                }
+                                Err(e) => {
+                                    emitter_guard.stop();
+                                    drop(active_guard);
+                                    return Err(e.to_string());
+                                }
+                            };
+
+                            if let Some(filtered) = filtered_items {
+                            // Stop progress emitter and enter non-cancellable committing phase before
+                            // acquiring the store mutex for the incremental commit transaction.
+                            emitter_guard.stop();
+                            let _ = on_event.send(ScanProgressEvent::Committing {
+                                files_scanned: filtered.len() as u64,
+                                dirs_scanned: 0,
+                            });
+
+                            let store_arc = Arc::clone(&state.store);
+                            let fs_type_inc = fs_type.clone();
+                            let ctrl_commit = Arc::clone(&control);
+                            let inc_res = tauri::async_runtime::spawn_blocking(move || {
+                                let mut store = store_arc.lock().unwrap();
+                                if ctrl_commit.is_cancelled() {
+                                    return Ok::<_, anyhow::Error>(None);
+                                }
+                                store.update_volume_metadata(vol_id, &fs_type_inc, total_bytes)?;
+                                let inc = store.commit_incremental_snapshot_checked(
+                                    vol_id,
+                                    Some((prev.snap_id, cursor)),
+                                    new_cursor,
+                                    &filtered,
+                                )?;
+                                let root_eid = store
+                                    .get_volume_root_entity(vol_id, inc.snap_seq)?
+                                    .map(|(id, _)| id);
+                                Ok(Some((inc, root_eid)))
+                            })
                             .await
                             .map_err(|e| e.to_string())?;
-                    if let UsnIncrementalOutcome::Delta {
-                        new_cursor,
-                        touched,
-                        ..
-                    } = outcome
-                    {
-                        let store_arc = Arc::clone(&state.store);
-                        let exclude_dirs_inc = state.exclude_dirs.clone();
-                        let fs_type_inc = fs_type.clone();
-                        let inc_res = tauri::async_runtime::spawn_blocking(move || {
-                            let mut store = store_arc.lock().unwrap();
-                            let filtered = store.filter_excluded_usn_items(
-                                vol_id,
-                                touched,
-                                &exclude_dirs_inc,
-                                |fid| resolve_path_by_file_id(dl, fid),
-                            );
-                            store.update_volume_metadata(vol_id, &fs_type_inc, total_bytes)?;
-                            let inc = store.commit_incremental_snapshot(vol_id, new_cursor, &filtered)?;
-                            let root_eid = store
-                                .get_volume_root_entity(vol_id, inc.snap_seq)?
-                                .map(|(id, _)| id);
-                            Ok::<_, anyhow::Error>((inc, root_eid))
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        match inc_res {
-                            Ok((inc, root_eid)) => {
-                                drop(active_guard);
-                                let _ = on_event.send(ScanProgressEvent::Completed {
-                                    volume_id: vol_id,
-                                    root_entity_id: root_eid,
-                                    snap_id: inc.snap_id,
-                                    snap_seq: inc.snap_seq,
-                                    files: inc.items_processed as u64,
-                                    dirs: inc.dirty_ancestors_updated as u64,
-                                    elapsed_ms: incremental_started.elapsed().as_millis() as u64,
-                                    change_events: inc.change_events_materialized,
-                                });
-                                return Ok(Some(CommitSummary {
-                                    snap_id: inc.snap_id,
-                                    snap_seq: inc.snap_seq,
-                                    deduped_hardlink_files: 0,
-                                    deduped_alloc_bytes_saved: 0,
-                                    partial_dirs_marked: 0,
-                                    change_events_materialized: inc.change_events_materialized,
-                                    total_logical_bytes: inc.total_logical_bytes,
-                                    total_alloc_bytes: inc.total_alloc_bytes,
-                                }));
+                            match inc_res {
+                                Ok(None) => {
+                                    drop(active_guard);
+                                    let _ = on_event.send(ScanProgressEvent::Cancelled);
+                                    return Ok(None);
+                                }
+                                Ok(Some((inc, root_eid))) => {
+                                    drop(active_guard);
+                                    let _ = on_event.send(ScanProgressEvent::Completed {
+                                        volume_id: vol_id,
+                                        root_entity_id: root_eid,
+                                        snap_id: inc.snap_id,
+                                        snap_seq: inc.snap_seq,
+                                        files: inc.total_files.max(0) as u64,
+                                        dirs: inc.total_dirs.max(0) as u64,
+                                        elapsed_ms: incremental_started.elapsed().as_millis() as u64,
+                                        change_events: inc.change_events_materialized,
+                                    });
+                                    return Ok(Some(CommitSummary {
+                                        snap_id: inc.snap_id,
+                                        snap_seq: inc.snap_seq,
+                                        deduped_hardlink_files: 0,
+                                        deduped_alloc_bytes_saved: 0,
+                                        partial_dirs_marked: 0,
+                                        change_events_materialized: inc.change_events_materialized,
+                                        total_logical_bytes: inc.total_logical_bytes,
+                                        total_alloc_bytes: inc.total_alloc_bytes,
+                                    }));
+                                }
+                                Err(e)
+                                    if e.downcast_ref::<diskdrift_store::incremental::IncrementalFallbackRequired>()
+                                        .is_some() =>
+                                {
+                                    // Resume scanning UI phase & emitter before falling through to full scan.
+                                    let _ = on_event.send(ScanProgressEvent::Started {
+                                        root: norm_root.clone(),
+                                    });
+                                    emitter_guard =
+                                        start_progress_emitter(&control, &on_event, scan_started);
+                                }
+                                Err(e) => {
+                                    drop(active_guard);
+                                    return Err(e.to_string());
+                                }
                             }
-                            Err(e)
-                                if e.downcast_ref::<diskdrift_store::incremental::IncrementalFallbackRequired>()
-                                    .is_some() =>
-                            {
-                                // Fall through cleanly to an authoritative full scan (tx already rolled back).
                             }
-                            Err(e) => return Err(e.to_string()),
                         }
+                        UsnIncrementalOutcome::FallbackRequired(_) => {}
                     }
                 }
             }
@@ -405,9 +670,19 @@ async fn start_scan(
 
     let pre_scan_cursor = if is_drive_root {
         if let Some(dl) = drive_letter {
-            tauri::async_runtime::spawn_blocking(move || query_current_usn_cursor(dl))
-                .await
-                .map_err(|e| e.to_string())?
+            match tauri::async_runtime::spawn_blocking(move || query_current_usn_cursor(dl)).await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    emitter_guard.stop();
+                    drop(active_guard);
+                    let msg = e.to_string();
+                    let _ = on_event.send(ScanProgressEvent::Error {
+                        message: msg.clone(),
+                    });
+                    return Err(msg);
+                }
+            }
         } else {
             None
         }
@@ -418,37 +693,6 @@ async fn start_scan(
     let excludes = state.exclude_dirs.clone();
     let root_path = PathBuf::from(&norm_root);
     let ctrl_clone = Arc::clone(&control);
-    let done_flag = Arc::new(AtomicBool::new(false));
-    let done_clone = Arc::clone(&done_flag);
-    let ctrl_progress = Arc::clone(&control);
-    let ch_progress = on_event.clone();
-    let scan_started = Instant::now();
-
-    let emitter_handle = std::thread::spawn(move || {
-        while !done_clone.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(200));
-            if done_clone.load(Ordering::Acquire) {
-                break;
-            }
-            let snap = ctrl_progress.progress_snapshot();
-            let elapsed_ms = scan_started.elapsed().as_millis() as u64;
-            let total_items = snap.files_scanned + snap.dirs_scanned;
-            let items_per_sec = total_items
-                .saturating_mul(1000)
-                .checked_div(elapsed_ms)
-                .unwrap_or(0);
-            let _ = ch_progress.send(ScanProgressEvent::Progress {
-                files_scanned: snap.files_scanned,
-                dirs_scanned: snap.dirs_scanned,
-                access_denied: snap.access_denied,
-                total_alloc_bytes: snap.total_alloc_bytes,
-                current_dir: snap.current_dir,
-                elapsed_ms,
-                items_per_sec,
-                paused: snap.paused,
-            });
-        }
-    });
 
     let scan_res = tauri::async_runtime::spawn_blocking(move || {
         let scanner = default_scanner();
@@ -461,12 +705,10 @@ async fn start_scan(
     .await
     .map_err(|e| e.to_string());
 
-    done_flag.store(true, Ordering::Release);
-    let _ = emitter_handle.join();
-
     let scan_res = match scan_res {
         Ok(r) => r,
         Err(e) => {
+            emitter_guard.stop();
             drop(active_guard);
             let _ = on_event.send(ScanProgressEvent::Error { message: e.clone() });
             return Err(e);
@@ -475,11 +717,19 @@ async fn start_scan(
 
     match scan_res {
         Ok(output) if output.cancelled => {
+            emitter_guard.stop();
             drop(active_guard);
             let _ = on_event.send(ScanProgressEvent::Cancelled);
             Ok(None)
         }
         Ok(output) => {
+            if control.wait_if_paused_or_cancelled() {
+                emitter_guard.stop();
+                drop(active_guard);
+                let _ = on_event.send(ScanProgressEvent::Cancelled);
+                return Ok(None);
+            }
+            emitter_guard.stop();
             let files = output.stats.files_scanned;
             let dirs = output.stats.dirs_scanned;
             let elapsed_ms = output.stats.elapsed.as_millis() as u64;
@@ -490,8 +740,12 @@ async fn start_scan(
 
             let store_arc = Arc::clone(&state.store);
             let norm_root_commit = norm_root.clone();
+            let ctrl_commit_full = Arc::clone(&control);
             let commit_res = tauri::async_runtime::spawn_blocking(move || {
                 let mut store = store_arc.lock().unwrap();
+                if ctrl_commit_full.is_cancelled() {
+                    return Ok::<_, anyhow::Error>(None);
+                }
                 let (vol_id, summary) = store.commit_full_snapshot_for_mount(
                     &norm_root_commit,
                     &fs_type,
@@ -503,7 +757,7 @@ async fn start_scan(
                 let root_eid = store
                     .get_volume_root_entity(vol_id, summary.snap_seq)?
                     .map(|(id, _)| id);
-                Ok::<_, anyhow::Error>((vol_id, summary, root_eid))
+                Ok(Some((vol_id, summary, root_eid)))
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -511,7 +765,11 @@ async fn start_scan(
             drop(active_guard);
 
             match commit_res {
-                Ok((vol_id, summary, root_eid)) => {
+                Ok(None) => {
+                    let _ = on_event.send(ScanProgressEvent::Cancelled);
+                    Ok(None)
+                }
+                Ok(Some((vol_id, summary, root_eid))) => {
                     let _ = on_event.send(ScanProgressEvent::Completed {
                         volume_id: vol_id,
                         root_entity_id: root_eid,
@@ -534,6 +792,7 @@ async fn start_scan(
             }
         }
         Err(e) => {
+            emitter_guard.stop();
             drop(active_guard);
             let msg = e.to_string();
             let _ = on_event.send(ScanProgressEvent::Error {
@@ -587,7 +846,7 @@ async fn reveal_entity_in_explorer(
         for (_, seg) in parts {
             full.push(seg);
         }
-        if !full.exists() {
+        if !to_win32_long_path(&full).exists() {
             return Ok(false);
         }
         #[cfg(windows)]
@@ -641,25 +900,59 @@ async fn get_anomalies(
     .map_err(|e| e.to_string())?
 }
 
-fn resolve_export_path(app: &tauri::AppHandle, requested: &str) -> Result<PathBuf, String> {
+fn open_unique_export_file(
+    app: &tauri::AppHandle,
+    requested: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
     let req_path = std::path::Path::new(requested);
-    if req_path.is_absolute() {
-        if let Some(parent) = req_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        return Ok(req_path.to_path_buf());
-    }
     let file_name = req_path
         .file_name()
         .ok_or_else(|| format!("Invalid export filename: {}", requested))?;
-    let base_dir = app
-        .path()
-        .download_dir()
-        .or_else(|_| app.path().document_dir())
-        .or_else(|_| app.path().app_local_data_dir())
-        .map_err(|e| e.to_string())?;
+    let base_dir = if req_path.is_absolute() {
+        req_path
+            .parent()
+            .ok_or_else(|| format!("Invalid export directory: {}", requested))?
+            .to_path_buf()
+    } else {
+        app.path()
+            .download_dir()
+            .or_else(|_| app.path().document_dir())
+            .or_else(|_| app.path().app_local_data_dir())
+            .map_err(|e| e.to_string())?
+    };
     std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
-    Ok(base_dir.join(file_name))
+
+    let first = base_dir.join(file_name);
+    let stem = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let ext = first.extension().and_then(|s| s.to_str());
+    for i in 0..10_000 {
+        let candidate = if i == 0 {
+            first.clone()
+        } else {
+            let name = match ext {
+                Some(e) => format!("{}_{}.{}", stem, i, e),
+                None => format!("{}_{}", stem, i),
+            };
+            base_dir.join(name)
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!(
+        "Unable to reserve a unique export path for '{}' in '{}'.",
+        requested,
+        base_dir.display()
+    ))
 }
 
 #[tauri::command]
@@ -669,12 +962,19 @@ async fn export_change_csv(
     snap_id: i64,
     out_path: String,
 ) -> Result<ExportResult, String> {
-    let resolved = resolve_export_path(&app, &out_path)?;
+    let (resolved, file) = open_unique_export_file(&app, &out_path)?;
     let store_arc = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
         let store = store_arc.lock().unwrap();
-        let count = diskdrift_analytics::export::export_change_report_csv(&store, snap_id, &resolved)
-            .map_err(|e| e.to_string())?;
+        let count =
+            match diskdrift_analytics::export::export_change_report_csv_to_file(&store, snap_id, file)
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&resolved);
+                    return Err(e.to_string());
+                }
+            };
         Ok(ExportResult {
             count,
             path: resolved.to_string_lossy().into_owned(),
@@ -692,18 +992,23 @@ async fn export_change_json(
     snap_id: i64,
     out_path: String,
 ) -> Result<ExportResult, String> {
-    let resolved = resolve_export_path(&app, &out_path)?;
+    let (resolved, file) = open_unique_export_file(&app, &out_path)?;
     let store_arc = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
         let store = store_arc.lock().unwrap();
-        let count = diskdrift_analytics::export::export_change_report_json(
+        let count = match diskdrift_analytics::export::export_change_report_json_to_file(
             &store,
             volume_id,
             snap_id,
-            &resolved,
+            file,
             10_000,
-        )
-        .map_err(|e| e.to_string())?;
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&resolved);
+                return Err(e.to_string());
+            }
+        };
         Ok(ExportResult {
             count,
             path: resolved.to_string_lossy().into_owned(),
@@ -718,20 +1023,27 @@ async fn export_inventory_csv(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     volume_id: i64,
+    snap_id: Option<i64>,
     snap_seq: i64,
     out_path: String,
 ) -> Result<ExportResult, String> {
-    let resolved = resolve_export_path(&app, &out_path)?;
+    let (resolved, file) = open_unique_export_file(&app, &out_path)?;
     let store_arc = Arc::clone(&state.store);
     tauri::async_runtime::spawn_blocking(move || {
         let store = store_arc.lock().unwrap();
-        let count = diskdrift_analytics::export::export_snapshot_inventory_csv(
+        let count = match diskdrift_analytics::export::export_snapshot_inventory_csv_checked_to_file(
             &store,
             volume_id,
+            snap_id,
             snap_seq,
-            &resolved,
-        )
-        .map_err(|e| e.to_string())?;
+            file,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&resolved);
+                return Err(e.to_string());
+            }
+        };
         Ok(ExportResult {
             count,
             path: resolved.to_string_lossy().into_owned(),
@@ -851,6 +1163,7 @@ fn main() {
             get_treemap,
             get_heatmap,
             diff_snapshots,
+            query_diff_events,
             get_category_growth,
             get_category_growth_range,
             reconstruct_path,
@@ -875,6 +1188,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diskdrift_platform::normalize_root_path as normalize_root_str;
     use diskdrift_platform::usn_incremental::UsnTouchedItem;
     use diskdrift_platform::{FileId128, ScanOutput, ScanStats, ScannedEntry};
 
@@ -983,7 +1297,7 @@ mod tests {
             touched,
             &["D:/AppCache/DiskDrift/".to_string()],
             |id| resolve_path_by_file_id(temp_drive, id),
-        );
+        ).unwrap();
         let names: Vec<&str> = kept.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["report.pdf", "unknown_parent.bin"]);
 

@@ -7,4 +7,5 @@ edition.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 diskdrift-platform = { path = "../diskdrift-platform" }
+serde.workspace = true
 thiserror.workspace = true

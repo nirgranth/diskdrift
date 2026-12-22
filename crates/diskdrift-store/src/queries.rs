@@ -1,6 +1,6 @@
 use crate::FsStore;
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,55 +115,207 @@ impl FsStore {
         let mut fid_delta_stmt = self.conn.prepare(
             "WITH touched_fids(file_id_hi, file_id_lo) AS (
                  SELECT DISTINCT e.file_id_hi, e.file_id_lo
-                 FROM change_events ce
-                 JOIN entities e ON e.entity_id = ce.entity_id
-                 WHERE ce.snap_id = ?1 AND ce.is_dir = 0
-             ),
-             fid_deltas AS (
-                 SELECT
-                     COALESCE((
-                         SELECT MAX(ev.alloc_size)
-                         FROM entities e2
-                         JOIN entity_versions ev ON ev.entity_id = e2.entity_id
-                         WHERE e2.volume_id = ?2 AND e2.is_dir = 0
-                           AND e2.file_id_hi = tf.file_id_hi AND e2.file_id_lo = tf.file_id_lo
-                           AND ev.valid_from_seq <= ?3
-                           AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
-                     ), 0) AS prev_alloc,
-                     COALESCE((
-                         SELECT MAX(ev.alloc_size)
-                         FROM entities e2
-                         JOIN entity_versions ev ON ev.entity_id = e2.entity_id
-                         WHERE e2.volume_id = ?2 AND e2.is_dir = 0
-                           AND e2.file_id_hi = tf.file_id_hi AND e2.file_id_lo = tf.file_id_lo
-                           AND ev.valid_from_seq <= ?4
-                           AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?4)
-                     ), 0) AS curr_alloc
-                 FROM touched_fids tf
+                 FROM entity_versions ev
+                 JOIN entities e ON e.entity_id = ev.entity_id AND e.is_dir = 0
+                 WHERE ev.volume_id = ?1
+                   AND (ev.valid_to_seq BETWEEN ?2 AND (?3 - 1)
+                        OR ev.valid_from_seq BETWEEN (?2 + 1) AND ?3)
              )
              SELECT
-                 COALESCE(SUM(CASE WHEN curr_alloc > prev_alloc THEN curr_alloc - prev_alloc ELSE 0 END), 0),
-                 COALESCE(SUM(CASE WHEN curr_alloc < prev_alloc THEN prev_alloc - curr_alloc ELSE 0 END), 0)
-             FROM fid_deltas",
+                 COALESCE((
+                     SELECT MAX(ev.alloc_size)
+                     FROM entities e2
+                     JOIN entity_versions ev ON ev.entity_id = e2.entity_id
+                     WHERE e2.volume_id = ?1 AND e2.is_dir = 0
+                       AND e2.file_id_hi = tf.file_id_hi AND e2.file_id_lo = tf.file_id_lo
+                       AND ev.valid_from_seq <= ?2
+                       AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?2)
+                 ), 0) AS prev_alloc,
+                 COALESCE((
+                     SELECT MAX(ev.alloc_size)
+                     FROM entities e2
+                     JOIN entity_versions ev ON ev.entity_id = e2.entity_id
+                     WHERE e2.volume_id = ?1 AND e2.is_dir = 0
+                       AND e2.file_id_hi = tf.file_id_hi AND e2.file_id_lo = tf.file_id_lo
+                       AND ev.valid_from_seq <= ?3
+                       AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
+                 ), 0) AS curr_alloc
+             FROM touched_fids tf",
         )?;
 
         let mut out = Vec::with_capacity(raw_rows.len());
         for (mut pt, prev_seq_opt) in raw_rows {
             if let Some(prev_seq) = prev_seq_opt {
-                let (added, removed): (i64, i64) = fid_delta_stmt.query_row(
-                    params![pt.snap_id, volume_id, prev_seq, pt.snap_seq],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                pt.added_bytes = added;
-                pt.removed_bytes = removed;
+                let mut added: i128 = 0;
+                let mut removed: i128 = 0;
+                let rows = fid_delta_stmt.query_map(params![volume_id, prev_seq, pt.snap_seq], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    let (prev_a, curr_a) = r?;
+                    if curr_a > prev_a {
+                        added += (curr_a as i128) - (prev_a as i128);
+                    } else if curr_a < prev_a {
+                        removed += (prev_a as i128) - (curr_a as i128);
+                    }
+                }
+                pt.added_bytes = added.clamp(0, i64::MAX as i128) as i64;
+                pt.removed_bytes = removed.clamp(0, i64::MAX as i128) as i64;
             }
             out.push(pt);
         }
         Ok(out)
     }
 
-    /// Change Heatmap union drill-down (`Snap A ∪ Snap B`) using SQLite FULL OUTER JOIN
-    /// so deleted folders remain visually inspectable alongside added/grown/shrank items.
+    fn find_volume_root_at_seq(&self, volume_id: i64, seq: i64) -> Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT ev.entity_id
+                 FROM entity_versions ev
+                 JOIN entities e ON e.entity_id = ev.entity_id
+                 WHERE ev.volume_id = ?1 AND ev.parent_entity_id IS NULL AND e.is_dir = 1
+                   AND ev.valid_from_seq <= ?2 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?2)
+                 ORDER BY ev.entity_id ASC LIMIT 1",
+                params![volume_id, seq],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn is_dir_root_at_seq(&self, volume_id: i64, dir_entity_id: i64, seq: i64) -> Result<Option<bool>> {
+        let parent: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT ev.parent_entity_id
+                 FROM entity_versions ev
+                 JOIN entities e ON e.entity_id = ev.entity_id
+                 WHERE ev.volume_id = ?1 AND ev.entity_id = ?2 AND e.is_dir = 1
+                   AND ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
+                 LIMIT 1",
+                params![volume_id, dir_entity_id, seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(parent.map(|p| p.is_none()))
+    }
+
+    fn resolve_dir_at_seq(
+        &self,
+        volume_id: i64,
+        dir_entity_id: i64,
+        from_seq: i64,
+        to_seq: i64,
+    ) -> Result<Option<i64>> {
+        // Bug #20: if `dir_entity_id` is a volume/scan root (`parent_entity_id IS NULL`) at
+        // `from_seq`, ALWAYS map it to the volume root at `to_seq` — never match an older
+        // nested subdirectory that happens to share `dir_entity_id`.
+        if self.is_dir_root_at_seq(volume_id, dir_entity_id, from_seq)? == Some(true) {
+            return self.find_volume_root_at_seq(volume_id, to_seq);
+        }
+
+        let active_target: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ev.entity_id
+                 FROM entity_versions ev
+                 JOIN entities e ON e.entity_id = ev.entity_id
+                 WHERE ev.volume_id = ?1 AND ev.entity_id = ?2 AND e.is_dir = 1
+                   AND ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
+                 LIMIT 1",
+                params![volume_id, dir_entity_id, to_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_target.is_some() {
+            return Ok(active_target);
+        }
+
+        // Walk ancestors at `from_seq` to find the relative folder path beneath the volume root.
+        let mut rel_parts: Vec<String> = Vec::new();
+        let mut curr = Some(dir_entity_id);
+        let mut steps = 0usize;
+        while let Some(eid) = curr {
+            steps += 1;
+            if steps > 4096 {
+                return Ok(None);
+            }
+            let row: Option<(Option<i64>, String)> = self
+                .conn
+                .query_row(
+                    "SELECT ev.parent_entity_id, ev.name
+                     FROM entity_versions ev
+                     JOIN entities e ON e.entity_id = ev.entity_id
+                     WHERE ev.volume_id = ?1 AND ev.entity_id = ?2 AND e.is_dir = 1
+                       AND ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
+                     LIMIT 1",
+                    params![volume_id, eid, from_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((parent_eid, name)) = row else {
+                return Ok(None);
+            };
+            if parent_eid.is_none() {
+                break;
+            }
+            rel_parts.push(name);
+            curr = parent_eid;
+        }
+
+        let mut target_eid: Option<i64> = self.find_volume_root_at_seq(volume_id, to_seq)?;
+        for part in rel_parts.iter().rev() {
+            let Some(pid) = target_eid else {
+                return Ok(None);
+            };
+            let exact: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT ev.entity_id
+                     FROM entity_versions ev
+                     JOIN entities e ON e.entity_id = ev.entity_id
+                     WHERE ev.volume_id = ?1 AND ev.parent_entity_id = ?2 AND e.is_dir = 1
+                       AND ev.name = ?3
+                       AND ev.valid_from_seq <= ?4 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?4)
+                     ORDER BY ev.entity_id ASC LIMIT 1",
+                    params![volume_id, pid, part, to_seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            #[cfg(windows)]
+            let resolved = if exact.is_some() {
+                exact
+            } else {
+                let part_key = crate::slot_name_key(part);
+                let mut stmt = self.conn.prepare(
+                    "SELECT ev.entity_id, ev.name
+                     FROM entity_versions ev
+                     JOIN entities e ON e.entity_id = ev.entity_id
+                     WHERE ev.volume_id = ?1 AND ev.parent_entity_id = ?2 AND e.is_dir = 1
+                       AND ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
+                     ORDER BY ev.entity_id ASC",
+                )?;
+                let mut rows = stmt.query(params![volume_id, pid, to_seq])?;
+                let mut found = None;
+                while let Some(r) = rows.next()? {
+                    let eid: i64 = r.get(0)?;
+                    let name: String = r.get(1)?;
+                    if crate::slot_name_key(&name) == part_key {
+                        found = Some(eid);
+                        break;
+                    }
+                }
+                found
+            };
+            #[cfg(not(windows))]
+            let resolved = exact;
+            target_eid = resolved;
+        }
+        Ok(target_eid)
+    }
+
+    /// Change Heatmap union drill-down (`Snap A ∪ Snap B`) in O(N) using two indexed queries
+    /// reconciled in Rust by `entity_id` first (then `(is_dir, name)` when scan roots differ).
     pub fn heatmap_drilldown(
         &self,
         volume_id: i64,
@@ -171,83 +323,178 @@ impl FsStore {
         seq_a: i64,
         seq_b: i64,
     ) -> Result<Vec<HeatmapNode>> {
-        let mut stmt = self.conn.prepare(
-            "
-            WITH children_a AS (
-                SELECT ev.entity_id, ev.name, e.is_dir, ev.logical_size, ev.alloc_size, ev.file_count, ev.is_partial
-                FROM entity_versions ev
-                JOIN entities e ON e.entity_id = ev.entity_id
-                WHERE ev.volume_id = ?1
-                  AND ev.parent_entity_id = ?2
-                  AND ev.valid_from_seq <= ?3
-                  AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)
-            ),
-            children_b AS (
-                SELECT ev.entity_id, ev.name, e.is_dir, ev.logical_size, ev.alloc_size, ev.file_count, ev.is_partial
-                FROM entity_versions ev
-                JOIN entities e ON e.entity_id = ev.entity_id
-                WHERE ev.volume_id = ?1
-                  AND ev.parent_entity_id = ?2
-                  AND ev.valid_from_seq <= ?4
-                  AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?4)
-            )
-            SELECT
-                COALESCE(b.entity_id, a.entity_id) AS entity_id,
-                COALESCE(b.name, a.name)           AS name,
-                COALESCE(b.is_dir, a.is_dir)       AS is_dir,
-                COALESCE(a.alloc_size, 0)          AS old_alloc,
-                COALESCE(b.alloc_size, 0)          AS new_alloc,
-                COALESCE(a.logical_size, 0)        AS old_logical,
-                COALESCE(b.logical_size, 0)        AS new_logical,
-                COALESCE(b.alloc_size, 0) - COALESCE(a.alloc_size, 0)     AS delta_alloc,
-                COALESCE(b.logical_size, 0) - COALESCE(a.logical_size, 0) AS delta_logical,
-                MAX(COALESCE(a.alloc_size, 0), COALESCE(b.alloc_size, 0)) AS display_area_bytes,
-                CASE
-                    WHEN a.entity_id IS NULL THEN 'ADDED'
-                    WHEN b.entity_id IS NULL THEN 'DELETED'
-                    WHEN b.alloc_size > a.alloc_size THEN 'GREW'
-                    WHEN b.alloc_size < a.alloc_size THEN 'SHRANK'
-                    ELSE 'UNCHANGED'
-                END AS heatmap_state,
-                CASE
-                    WHEN COALESCE(a.alloc_size, 0) = 0 THEN NULL
-                    ELSE ROUND((COALESCE(b.alloc_size, 0) - a.alloc_size) * 100.0 / a.alloc_size, 2)
-                END AS pct_change,
-                COALESCE(b.file_count, a.file_count, 0) AS file_count,
-                MAX(COALESCE(a.is_partial, 0), COALESCE(b.is_partial, 0)) AS is_partial
-            FROM children_a a
-            FULL OUTER JOIN children_b b ON a.entity_id = b.entity_id
-            ORDER BY display_area_bytes DESC
-            ",
-        )?;
-
-        let rows = stmt.query_map(params![volume_id, root_entity_id, seq_a, seq_b], |r| {
-            Ok(HeatmapNode {
-                entity_id: r.get(0)?,
-                name: r.get(1)?,
-                is_dir: r.get::<_, i64>(2)? != 0,
-                old_alloc: r.get(3)?,
-                new_alloc: r.get(4)?,
-                old_logical: r.get(5)?,
-                new_logical: r.get(6)?,
-                delta_alloc: r.get(7)?,
-                delta_logical: r.get(8)?,
-                display_area_bytes: r.get(9)?,
-                heatmap_state: r.get(10)?,
-                pct_change: r.get(11)?,
-                file_count: r.get(12)?,
-                is_partial: r.get::<_, i64>(13)? != 0,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        crate::ensure_completed_seq(&self.conn, volume_id, seq_a)?;
+        if seq_b != seq_a {
+            crate::ensure_completed_seq(&self.conn, volume_id, seq_b)?;
         }
+        let root_a = self
+            .resolve_dir_at_seq(volume_id, root_entity_id, seq_b, seq_a)?
+            .unwrap_or(root_entity_id);
+        let root_b = self
+            .resolve_dir_at_seq(volume_id, root_entity_id, seq_a, seq_b)?
+            .unwrap_or(root_entity_id);
+
+        #[derive(Clone)]
+        struct ChildRow {
+            entity_id: i64,
+            name: String,
+            is_dir: bool,
+            logical_size: i64,
+            alloc_size: i64,
+            file_count: i64,
+            is_partial: bool,
+        }
+        let mut child_stmt = self.conn.prepare(
+            "SELECT ev.entity_id, ev.name, e.is_dir, ev.logical_size, ev.alloc_size, ev.file_count, ev.is_partial
+             FROM entity_versions ev
+             JOIN entities e ON e.entity_id = ev.entity_id
+             WHERE ev.volume_id = ?1
+               AND ev.parent_entity_id = ?2
+               AND ev.valid_from_seq <= ?3
+               AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)",
+        )?;
+        let load_children = |stmt: &mut rusqlite::Statement<'_>, root_id: i64, seq: i64| -> Result<Vec<ChildRow>> {
+            let rows = stmt.query_map(params![volume_id, root_id, seq], |r| {
+                Ok(ChildRow {
+                    entity_id: r.get(0)?,
+                    name: r.get(1)?,
+                    is_dir: r.get::<_, i64>(2)? != 0,
+                    logical_size: r.get(3)?,
+                    alloc_size: r.get(4)?,
+                    file_count: r.get(5)?,
+                    is_partial: r.get::<_, i64>(6)? != 0,
+                })
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row?);
+            }
+            Ok(v)
+        };
+
+        let side_a = load_children(&mut child_stmt, root_a, seq_a)?;
+        let side_b = load_children(&mut child_stmt, root_b, seq_b)?;
+
+        let make_node = |a: Option<&ChildRow>, b: Option<&ChildRow>| -> HeatmapNode {
+            let (entity_id, name, is_dir) = match (a, b) {
+                (_, Some(br)) => (br.entity_id, br.name.clone(), br.is_dir),
+                (Some(ar), None) => (ar.entity_id, ar.name.clone(), ar.is_dir),
+                (None, None) => unreachable!(),
+            };
+            let old_alloc = a.map_or(0, |r| r.alloc_size);
+            let new_alloc = b.map_or(0, |r| r.alloc_size);
+            let old_logical = a.map_or(0, |r| r.logical_size);
+            let new_logical = b.map_or(0, |r| r.logical_size);
+            let delta_alloc = (new_alloc as i128 - old_alloc as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            let delta_logical = (new_logical as i128 - old_logical as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            let display_area_bytes = old_alloc.max(new_alloc);
+            let heatmap_state = if a.is_none() {
+                "ADDED"
+            } else if b.is_none() {
+                "DELETED"
+            } else if new_alloc > old_alloc {
+                "GREW"
+            } else if new_alloc < old_alloc {
+                "SHRANK"
+            } else {
+                "UNCHANGED"
+            }
+            .to_string();
+            let pct_change = if old_alloc == 0 {
+                None
+            } else {
+                let raw = ((new_alloc as f64 - old_alloc as f64) * 100.0) / old_alloc as f64;
+                Some((raw * 100.0).round() / 100.0)
+            };
+            let file_count = b.or(a).map_or(0, |r| r.file_count);
+            let is_partial = a.is_some_and(|r| r.is_partial) || b.is_some_and(|r| r.is_partial);
+            HeatmapNode {
+                entity_id,
+                name,
+                is_dir,
+                old_alloc,
+                new_alloc,
+                old_logical,
+                new_logical,
+                delta_alloc,
+                delta_logical,
+                display_area_bytes,
+                heatmap_state,
+                pct_change,
+                file_count,
+                is_partial,
+            }
+        };
+
+        let mut b_by_eid: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::with_capacity(side_b.len());
+        for (i, b) in side_b.iter().enumerate() {
+            b_by_eid.insert(b.entity_id, i);
+        }
+        let mut a_matched = vec![false; side_a.len()];
+        let mut b_matched = vec![false; side_b.len()];
+        let mut out: Vec<HeatmapNode> = Vec::with_capacity(side_a.len().max(side_b.len()));
+
+        // Pass 1: exact entity_id matching (works across moved/renamed folders too).
+        for (i, a) in side_a.iter().enumerate() {
+            if let Some(&j) = b_by_eid.get(&a.entity_id) {
+                if !b_matched[j] {
+                    a_matched[i] = true;
+                    b_matched[j] = true;
+                    out.push(make_node(Some(a), Some(&side_b[j])));
+                }
+            }
+        }
+
+        // Pass 2: if roots differ (recreated directory), pair remaining items by `(is_dir, name)`.
+        if root_a != root_b {
+            let mut b_by_name: std::collections::HashMap<(bool, String), Vec<usize>> =
+                std::collections::HashMap::new();
+            for (j, b) in side_b.iter().enumerate() {
+                if !b_matched[j] {
+                    b_by_name
+                        .entry((b.is_dir, crate::slot_name_key(&b.name)))
+                        .or_default()
+                        .push(j);
+                }
+            }
+            for (i, a) in side_a.iter().enumerate() {
+                if a_matched[i] {
+                    continue;
+                }
+                if let Some(list) = b_by_name.get_mut(&(a.is_dir, crate::slot_name_key(&a.name))) {
+                    if let Some(j) = list.pop() {
+                        a_matched[i] = true;
+                        b_matched[j] = true;
+                        out.push(make_node(Some(a), Some(&side_b[j])));
+                    }
+                }
+            }
+        }
+
+        for (i, a) in side_a.iter().enumerate() {
+            if !a_matched[i] {
+                out.push(make_node(Some(a), None));
+            }
+        }
+        for (j, b) in side_b.iter().enumerate() {
+            if !b_matched[j] {
+                out.push(make_node(None, Some(b)));
+            }
+        }
+
+        out.sort_by(|x, y| {
+            y.display_area_bytes
+                .cmp(&x.display_area_bytes)
+                .then_with(|| x.entity_id.cmp(&y.entity_id))
+        });
         Ok(out)
     }
 
     pub fn get_volume_root_entity(&self, volume_id: i64, seq: i64) -> Result<Option<(i64, String)>> {
-        use rusqlite::OptionalExtension;
+        crate::ensure_completed_seq(&self.conn, volume_id, seq)?;
         self.conn
             .query_row(
                 "SELECT ev.entity_id, ev.name
@@ -272,6 +519,30 @@ impl FsStore {
     }
 
     pub fn reconstruct_path(&self, entity_id: i64, seq: i64) -> Result<Vec<(i64, String)>> {
+        let vol_opt: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT volume_id FROM entities WHERE entity_id = ?1",
+                params![entity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(vol_id) = vol_opt {
+            crate::ensure_completed_seq(&self.conn, vol_id, seq)?;
+        } else {
+            let any_seq: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM snapshots WHERE snap_seq = ?1 AND status = 'COMPLETED' LIMIT 1",
+                    params![seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if any_seq.is_none() {
+                anyhow::bail!("Snapshot sequence {} does not exist (or is not COMPLETED).", seq);
+            }
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             "
             WITH RECURSIVE chain(entity_id, parent_entity_id, name, depth) AS (
@@ -287,6 +558,7 @@ impl FsStore {
                   ON ev.entity_id = c.parent_entity_id
                  AND ev.valid_from_seq <= ?2
                  AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?2)
+                WHERE c.depth < 32768
             )
             SELECT entity_id, name FROM chain ORDER BY depth DESC
             ",
@@ -316,8 +588,7 @@ pub struct SearchHit {
 }
 
 impl FsStore {
-    /// Fast substring search across current or all historical snapshots using FTS5 trigram
-    /// (falling back to LIKE for 1-2 character queries below the trigram minimum).
+    /// Substring search across current or all historical snapshots with full Unicode case folding.
     pub fn search_inventory(
         &self,
         volume_id: i64,
@@ -327,6 +598,9 @@ impl FsStore {
         min_bytes: i64,
         limit: i64,
     ) -> Result<Vec<SearchHit>> {
+        if let Some(seq) = seq_opt {
+            crate::ensure_completed_seq(&self.conn, volume_id, seq)?;
+        }
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
@@ -336,79 +610,37 @@ impl FsStore {
             .filter(|s| !s.is_empty());
 
         let mut out = Vec::new();
-        if q.chars().count() >= 3 {
-            let fts_match = format!("\"{}\"", q.replace('"', "\"\""));
-            let mut stmt = self.conn.prepare(
-                "SELECT ev.entity_id, ev.name, e.is_dir, ev.logical_size, ev.alloc_size,
-                        ev.valid_from_seq, ev.valid_to_seq, COALESCE(ex.category, 'other')
-                 FROM entity_name_fts f
-                 JOIN entity_versions ev ON ev.version_id = f.rowid
-                 JOIN entities e ON e.entity_id = ev.entity_id
-                 LEFT JOIN extensions ex ON ex.ext_id = ev.ext_id
-                 WHERE entity_name_fts MATCH ?1
-                   AND ev.volume_id = ?2
-                   AND (?3 IS NULL OR (ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)))
-                   AND (?4 IS NULL OR ex.ext = ?4)
-                   AND ev.alloc_size >= ?5
-                 ORDER BY ev.alloc_size DESC
-                 LIMIT ?6",
-            )?;
-            let rows = stmt.query_map(
-                params![fts_match, volume_id, seq_opt, ext_norm, min_bytes, limit],
-                |r| {
-                    Ok(SearchHit {
-                        entity_id: r.get(0)?,
-                        name: r.get(1)?,
-                        is_dir: r.get::<_, i64>(2)? != 0,
-                        logical_size: r.get(3)?,
-                        alloc_size: r.get(4)?,
-                        valid_from_seq: r.get(5)?,
-                        valid_to_seq: r.get(6)?,
-                        category: r.get(7)?,
-                    })
-                },
-            )?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let escaped = q
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let like_pat = format!("%{}%", escaped);
-            let mut stmt = self.conn.prepare(
-                "SELECT ev.entity_id, ev.name, e.is_dir, ev.logical_size, ev.alloc_size,
-                        ev.valid_from_seq, ev.valid_to_seq, COALESCE(ex.category, 'other')
-                 FROM entity_versions ev
-                 JOIN entities e ON e.entity_id = ev.entity_id
-                 LEFT JOIN extensions ex ON ex.ext_id = ev.ext_id
-                 WHERE ev.volume_id = ?1
-                   AND ev.name LIKE ?2 ESCAPE '\\'
-                   AND (?3 IS NULL OR (ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)))
-                   AND (?4 IS NULL OR ex.ext = ?4)
-                   AND ev.alloc_size >= ?5
-                 ORDER BY ev.alloc_size DESC
-                 LIMIT ?6",
-            )?;
-            let rows = stmt.query_map(
-                params![volume_id, like_pat, seq_opt, ext_norm, min_bytes, limit],
-                |r| {
-                    Ok(SearchHit {
-                        entity_id: r.get(0)?,
-                        name: r.get(1)?,
-                        is_dir: r.get::<_, i64>(2)? != 0,
-                        logical_size: r.get(3)?,
-                        alloc_size: r.get(4)?,
-                        valid_from_seq: r.get(5)?,
-                        valid_to_seq: r.get(6)?,
-                        category: r.get(7)?,
-                    })
-                },
-            )?;
-            for r in rows {
-                out.push(r?);
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT ev.entity_id, ev.name, e.is_dir, ev.logical_size, ev.alloc_size,
+                    ev.valid_from_seq, ev.valid_to_seq, COALESCE(ex.category, 'other')
+             FROM entity_versions ev
+             JOIN entities e ON e.entity_id = ev.entity_id
+             LEFT JOIN extensions ex ON ex.ext_id = ev.ext_id
+             WHERE ev.volume_id = ?1
+               AND unicode_contains(ev.name, ?2)
+               AND (?3 IS NULL OR (ev.valid_from_seq <= ?3 AND (ev.valid_to_seq IS NULL OR ev.valid_to_seq >= ?3)))
+               AND (?4 IS NULL OR ex.ext = ?4)
+               AND ev.alloc_size >= ?5
+             ORDER BY ev.alloc_size DESC
+             LIMIT ?6",
+        )?;
+        let rows = stmt.query_map(
+            params![volume_id, q, seq_opt, ext_norm, min_bytes, limit],
+            |r| {
+                Ok(SearchHit {
+                    entity_id: r.get(0)?,
+                    name: r.get(1)?,
+                    is_dir: r.get::<_, i64>(2)? != 0,
+                    logical_size: r.get(3)?,
+                    alloc_size: r.get(4)?,
+                    valid_from_seq: r.get(5)?,
+                    valid_to_seq: r.get(6)?,
+                    category: r.get(7)?,
+                })
+            },
+        )?;
+        for r in rows {
+            out.push(r?);
         }
         Ok(out)
     }

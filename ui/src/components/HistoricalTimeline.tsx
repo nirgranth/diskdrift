@@ -40,13 +40,27 @@ export const HistoricalTimeline: React.FC<Props> = ({
         formatter: (params: any[]) => {
           const idx = params[0]?.dataIndex ?? 0;
           const p = points[idx];
-          return [
+          if (!p) return "";
+          const prev = idx > 0 ? points[idx - 1] : null;
+          const removedLabel = p.removedBytes > 0 ? `-${formatBytes(p.removedBytes)}` : "0 B";
+          const lines = [
             `<b>Snapshot #${p.snapSeq}</b> (${p.scanMode})`,
             `Allocated: ${formatBytes(p.totalAllocBytes)}`,
             `Logical: ${formatBytes(p.totalLogicalBytes)}`,
-            `Added: ${formatBytes(p.addedBytes, true)} | Removed: -${formatBytes(p.removedBytes)}`,
-            `Files: ${p.totalFiles.toLocaleString()} | Dirs: ${p.totalDirs.toLocaleString()}`,
-          ].join("<br/>");
+            `Added: ${formatBytes(p.addedBytes, true)} | Removed: ${removedLabel}`,
+          ];
+          if (prev) {
+            const netAlloc = p.totalAllocBytes - prev.totalAllocBytes;
+            const netLogical = p.totalLogicalBytes - prev.totalLogicalBytes;
+            const absChange = Math.abs(netAlloc);
+            const churn = p.addedBytes + p.removedBytes;
+            lines.push(
+              `Net vs #${prev.snapSeq}: ${formatBytes(netAlloc, true)} (Logical ${formatBytes(netLogical, true)})`,
+              `Abs Change: ${formatBytes(absChange)} | Churn: ${formatBytes(churn)}`
+            );
+          }
+          lines.push(`Files: ${p.totalFiles.toLocaleString()} | Dirs: ${p.totalDirs.toLocaleString()}`);
+          return lines.join("<br/>");
         },
       },
       legend: { top: 4, textStyle: { color: "#cbd5e1" } },
@@ -126,6 +140,21 @@ export const HistoricalTimeline: React.FC<Props> = ({
               ))}
             </select>
           </label>
+          {(() => {
+            const snapA = points.find((p) => p.snapSeq === seqA);
+            const snapB = points.find((p) => p.snapSeq === seqB);
+            if (!snapA || !snapB || seqA === seqB) return null;
+            const net = snapB.totalAllocBytes - snapA.totalAllocBytes;
+            return (
+              <span className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-300">
+                Net:{" "}
+                <span className={net >= 0 ? "text-rose-400" : "text-emerald-400"}>
+                  {formatBytes(net, true)}
+                </span>{" "}
+                · Abs: {formatBytes(Math.abs(net))}
+              </span>
+            );
+          })()}
         </div>
       </div>
       <div ref={chartRef} className="min-h-[300px] flex-1 rounded-lg border border-slate-800 bg-slate-900 p-2" />
@@ -140,7 +169,10 @@ export const HistoricalTimeline: React.FC<Props> = ({
           </div>
         ) : (
           <div className="max-h-60 overflow-auto divide-y divide-slate-800/70">
-            {[...points].reverse().map((p) => {
+            {[...points].reverse().map((p, revIdx) => {
+              const origIdx = points.length - 1 - revIdx;
+              const prev = origIdx > 0 ? points[origIdx - 1] : null;
+              const netDelta = prev ? p.totalAllocBytes - prev.totalAllocBytes : null;
               const isConfirming = confirmId === p.snapId;
               const isDeleting = deletingSnapId === p.snapId;
               return (
@@ -162,6 +194,15 @@ export const HistoricalTimeline: React.FC<Props> = ({
                   <div className="flex items-center gap-4">
                     <span className="font-mono text-slate-300">
                       {formatBytes(p.totalAllocBytes)} · {p.totalFiles.toLocaleString()} files
+                      {netDelta !== null && (
+                        <span className="ml-2 text-slate-400">
+                          (Net{" "}
+                          <span className={netDelta >= 0 ? "text-rose-400" : "text-emerald-400"}>
+                            {formatBytes(netDelta, true)}
+                          </span>
+                          {" · "}Abs {formatBytes(Math.abs(netDelta))})
+                        </span>
+                      )}
                     </span>
                     {isConfirming ? (
                       <div className="flex items-center gap-1.5">

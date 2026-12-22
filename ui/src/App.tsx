@@ -49,6 +49,12 @@ export const App: React.FC = () => {
 
   const [breadcrumbs, setBreadcrumbs] = useState<Array<{ id: number; name: string }>>([]);
   const [heatmapNodes, setHeatmapNodes] = useState<HeatmapNode[]>([]);
+  const [heatmapContext, setHeatmapContext] = useState<{
+    volId: number | null;
+    rootId: number | null;
+    seqA: number;
+    seqB: number;
+  } | null>(null);
   const [changes, setChanges] = useState<DiffRow[]>([]);
   const [categories, setCategories] = useState<CategoryGrowthRow[]>([]);
   const [anomalies, setAnomalies] = useState<AnomalyAlert[]>([]);
@@ -74,6 +80,7 @@ export const App: React.FC = () => {
     setTimeline([]);
     setBreadcrumbs([]);
     setHeatmapNodes([]);
+    setHeatmapContext(null);
     setChanges([]);
     setCategories([]);
     setAnomalies([]);
@@ -122,9 +129,9 @@ export const App: React.FC = () => {
         chosenVol = vols.find((v) => v.volumeId === preferredVolId);
       }
       if (!chosenVol && preferredRoot) {
-        chosenVol = vols.find(
-          (v) => v.mountPoint.toLowerCase() === preferredRoot.toLowerCase()
-        );
+        chosenVol =
+          vols.find((v) => v.mountPoint === preferredRoot) ??
+          vols.find((v) => v.mountPoint.toLowerCase() === preferredRoot.toLowerCase());
       }
       if (!chosenVol && vols.length > 0 && !preferredRoot) {
         chosenVol = vols[0];
@@ -137,6 +144,7 @@ export const App: React.FC = () => {
         activeVolRef.current = chosenVol.volumeId;
         setActiveVol(chosenVol.volumeId);
         setScanTarget(chosenVol.mountPoint);
+        setUseCustomPath(false);
         await loadVolumeData(chosenVol.volumeId);
       } else {
         volumeReqRef.current++;
@@ -145,6 +153,7 @@ export const App: React.FC = () => {
         setActiveVol(null);
         if (!preferredRoot && drives.length > 0) {
           setScanTarget(drives[0].mountPoint);
+          setUseCustomPath(false);
         }
         clearVolumeScopedState();
       }
@@ -167,30 +176,42 @@ export const App: React.FC = () => {
       return;
     }
     let cancelled = false;
-    api.getHeatmap(activeVol, currentRootId, seqA, seqB).then((nodes) => {
-      if (!cancelled) setHeatmapNodes(nodes);
-    });
-    api.diffSnapshots(activeVol, seqA, seqB, 500).then((rows) => {
-      if (!cancelled) setChanges(rows);
-    });
-    if (seqA !== seqB) {
-      api.getCategoryGrowthRange(activeVol, seqA, seqB).then((rows) => {
-        if (!cancelled) setCategories(rows);
-      });
-    } else {
-      const snapB = timeline.find((t) => t.snapSeq === seqB);
-      if (snapB) {
-        api.getCategoryGrowth(snapB.snapId).then((rows) => {
-          if (!cancelled) setCategories(rows);
-        });
-      }
-    }
     const snapB = timeline.find((t) => t.snapSeq === seqB);
-    if (snapB) {
-      api.getAnomalies(activeVol, snapB.snapId).then((rows) => {
-        if (!cancelled) setAnomalies(rows);
+
+    const catPromise =
+      seqA !== seqB
+        ? api.getCategoryGrowthRange(activeVol, seqA, seqB)
+        : snapB
+        ? api.getCategoryGrowth(snapB.snapId)
+        : Promise.resolve<CategoryGrowthRow[]>([]);
+    const anomPromise = snapB
+      ? api.getAnomalies(activeVol, snapB.snapId)
+      : Promise.resolve<AnomalyAlert[]>([]);
+
+    Promise.all([
+      api.getHeatmap(activeVol, currentRootId, seqA, seqB),
+      api.diffSnapshots(activeVol, seqA, seqB, 500),
+      catPromise,
+      anomPromise,
+    ])
+      .then(([nodes, diffRows, catRows, anomRows]) => {
+        if (cancelled) return;
+        setHeatmapNodes(nodes);
+        setHeatmapContext({ volId: activeVol, rootId: currentRootId, seqA, seqB });
+        setChanges(diffRows);
+        setCategories(catRows);
+        setAnomalies(anomRows);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setHeatmapNodes([]);
+        setHeatmapContext(null);
+        setChanges([]);
+        setCategories([]);
+        setAnomalies([]);
+        setScanStatus(`Failed to load snapshot data: ${String(err)}`);
       });
-    }
+
     return () => {
       cancelled = true;
     };
@@ -202,49 +223,85 @@ export const App: React.FC = () => {
       const b = Math.max(nextA, nextB);
       const reqId = ++comparisonReqRef.current;
       const volAtStart = activeVol;
+      const currentCrumbId = breadcrumbs[breadcrumbs.length - 1]?.id ?? null;
+      const wasDrilledDown = breadcrumbs.length > 1 && currentCrumbId !== null;
       setSeqA(a);
       setSeqB(b);
       if (volAtStart !== null) {
-        const rootInfo = await api.getVolumeRoot(volAtStart, b);
-        if (reqId !== comparisonReqRef.current) return;
-        if (rootInfo) {
-          setBreadcrumbs((prev) =>
-            prev.length <= 1 ? [{ id: rootInfo[0], name: rootInfo[1] }] : prev
-          );
+        try {
+          if (wasDrilledDown && currentCrumbId !== null) {
+            let chain = await api.reconstructPath(currentCrumbId, b);
+            if (reqId !== comparisonReqRef.current) return;
+            if (chain.length === 0 && a !== b) {
+              chain = await api.reconstructPath(currentCrumbId, a);
+              if (reqId !== comparisonReqRef.current) return;
+            }
+            if (chain.length > 0) {
+              setBreadcrumbs(chain.map(([id, name]) => ({ id, name })));
+              return;
+            }
+          }
+          const rootInfo = await api.getVolumeRoot(volAtStart, b);
+          if (reqId !== comparisonReqRef.current) return;
+          if (rootInfo) {
+            setBreadcrumbs([{ id: rootInfo[0], name: rootInfo[1] }]);
+          } else {
+            setBreadcrumbs([]);
+          }
+        } catch (err) {
+          if (reqId === comparisonReqRef.current) {
+            setScanStatus(`Failed to update folder path: ${String(err)}`);
+          }
         }
       }
     },
-    [activeVol]
+    [activeVol, breadcrumbs]
   );
 
   const driveOptions = useMemo(() => {
-    const map = new Map<string, { mountPoint: string; label: string; vol?: VolumeSummary }>();
-    for (const d of systemDrives) {
-      const key = d.mountPoint.toLowerCase();
-      map.set(key, {
-        mountPoint: d.mountPoint,
-        label: `${d.mountPoint} (${d.fsType} · ${formatBytes(d.totalBytes)})`,
+    const mountCounts = new Map<string, number>();
+    for (const v of volumes) {
+      const k = v.mountPoint.toLowerCase();
+      mountCounts.set(k, (mountCounts.get(k) ?? 0) + 1);
+    }
+    const opts: Array<{ value: string; mountPoint: string; label: string; vol?: VolumeSummary }> =
+      [];
+    for (const v of volumes) {
+      const multi = (mountCounts.get(v.mountPoint.toLowerCase()) ?? 0) > 1;
+      const serialHint = multi ? ` · #${v.volumeId}` : "";
+      opts.push({
+        value: `vol:${v.volumeId}`,
+        mountPoint: v.mountPoint,
+        label: `${v.mountPoint}${serialHint} (${v.fsType} · ${v.snapshotCount} snap${
+          v.snapshotCount === 1 ? "" : "s"
+        })`,
+        vol: v,
       });
     }
-    for (const v of volumes) {
-      const key = v.mountPoint.toLowerCase();
-      const existing = map.get(key);
-      if (existing) {
-        existing.vol = v;
-        existing.label = `${existing.mountPoint} (${v.fsType} · ${v.snapshotCount} snap${v.snapshotCount === 1 ? "" : "s"})`;
-      } else {
-        map.set(key, {
-          mountPoint: v.mountPoint,
-          label: `${v.mountPoint} (${v.fsType} · ${v.snapshotCount} snap${v.snapshotCount === 1 ? "" : "s"})`,
-          vol: v,
+    for (const d of systemDrives) {
+      const hasVol = volumes.some(
+        (v) => v.mountPoint.toLowerCase() === d.mountPoint.toLowerCase()
+      );
+      if (!hasVol) {
+        opts.push({
+          value: `drive:${d.mountPoint}`,
+          mountPoint: d.mountPoint,
+          label: `${d.mountPoint} (${d.fsType} · ${formatBytes(d.totalBytes)})`,
         });
       }
     }
-    return Array.from(map.values());
+    return opts;
   }, [systemDrives, volumes]);
 
   // With nothing to pick from (drives are only listed on Windows), a path must be typed.
   const customPathActive = useCustomPath || (drivesLoaded && driveOptions.length === 0);
+  const selectedDropdownValue = customPathActive
+    ? CUSTOM_TARGET_VALUE
+    : activeVol !== null && volumes.some((v) => v.volumeId === activeVol)
+    ? `vol:${activeVol}`
+    : scanTarget
+    ? `drive:${scanTarget}`
+    : "";
   const effectiveTarget = customPathActive ? customPath.trim() : scanTarget;
 
   const handleTargetSelect = async (value: string) => {
@@ -253,22 +310,25 @@ export const App: React.FC = () => {
       return;
     }
     setUseCustomPath(false);
-    setScanTarget(value);
-    const matchedVol = volumes.find(
-      (v) => v.mountPoint.toLowerCase() === value.toLowerCase()
-    );
-    if (matchedVol) {
-      clearVolumeScopedState();
-      activeVolRef.current = matchedVol.volumeId;
-      setActiveVol(matchedVol.volumeId);
-      await loadVolumeData(matchedVol.volumeId);
-    } else {
-      volumeReqRef.current++;
-      comparisonReqRef.current++;
-      activeVolRef.current = null;
-      setActiveVol(null);
-      clearVolumeScopedState();
+    if (value.startsWith("vol:")) {
+      const volId = Number(value.slice(4));
+      const matchedVol = volumes.find((v) => v.volumeId === volId);
+      if (matchedVol) {
+        setScanTarget(matchedVol.mountPoint);
+        clearVolumeScopedState();
+        activeVolRef.current = matchedVol.volumeId;
+        setActiveVol(matchedVol.volumeId);
+        await loadVolumeData(matchedVol.volumeId);
+        return;
+      }
     }
+    const mount = value.startsWith("drive:") ? value.slice(6) : value;
+    setScanTarget(mount);
+    volumeReqRef.current++;
+    comparisonReqRef.current++;
+    activeVolRef.current = null;
+    setActiveVol(null);
+    clearVolumeScopedState();
   };
 
   const handleDeleteSnapshot = async (snapId: number, snapSeq: number) => {
@@ -307,8 +367,10 @@ export const App: React.FC = () => {
       itemsPerSec: 0,
       paused: false,
     });
+    let scanEnded = false;
     try {
       await api.startScan(effectiveTarget, 8, (ev) => {
+        if (scanEnded) return;
         if (ev.event === "started") {
           setScanStatus(`Scanning ${ev.data.root}...`);
         } else if (ev.event === "progress") {
@@ -330,6 +392,7 @@ export const App: React.FC = () => {
               ? {
                   ...prev,
                   phase: "committing",
+                  paused: false,
                   filesScanned: ev.data.filesScanned,
                   dirsScanned: ev.data.dirsScanned,
                 }
@@ -339,6 +402,7 @@ export const App: React.FC = () => {
             `Saving ${ev.data.filesScanned.toLocaleString()} files & building diffs...`
           );
         } else if (ev.event === "completed") {
+          scanEnded = true;
           setScanStatus(
             `Snap #${ev.data.snapSeq} committed (${ev.data.files.toLocaleString()} files in ${(
               ev.data.elapsedMs / 1000
@@ -349,16 +413,19 @@ export const App: React.FC = () => {
             setIsScanning(false);
           });
         } else if (ev.event === "cancelled") {
+          scanEnded = true;
           setScanStatus("Scan cancelled safely.");
           setLiveProgress(null);
           setIsScanning(false);
         } else if (ev.event === "error") {
+          scanEnded = true;
           setScanStatus(`Error: ${ev.data.message}`);
           setLiveProgress(null);
           setIsScanning(false);
         }
       });
     } catch (err: any) {
+      scanEnded = true;
       setScanStatus(`Scan failed: ${String(err)}`);
       setLiveProgress(null);
       setIsScanning(false);
@@ -371,14 +438,14 @@ export const App: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="text-base font-bold tracking-tight text-sky-400">DiskDrift</div>
           <select
-            value={customPathActive ? CUSTOM_TARGET_VALUE : scanTarget}
+            value={selectedDropdownValue}
             disabled={isScanning || deletingSnapId !== null}
             onChange={(e) => handleTargetSelect(e.target.value)}
             className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 disabled:opacity-50"
           >
             {!drivesLoaded && <option value="">Loading drives...</option>}
             {driveOptions.map((opt) => (
-              <option key={opt.mountPoint} value={opt.mountPoint}>
+              <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>
             ))}
@@ -439,19 +506,21 @@ export const App: React.FC = () => {
           >
             {isScanning ? "Scanning..." : "Scan Drive"}
           </button>
-          {isScanning && (
+          {isScanning && liveProgress && (
             <>
               <button
+                disabled={liveProgress.phase === "committing"}
                 onClick={() =>
-                  liveProgress?.paused ? api.resumeScan() : api.pauseScan()
+                  liveProgress.paused ? api.resumeScan() : api.pauseScan()
                 }
-                className="rounded border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                className="rounded border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {liveProgress?.paused ? "Resume" : "Pause"}
+                {liveProgress.paused ? "Resume" : "Pause"}
               </button>
               <button
+                disabled={liveProgress.phase === "committing"}
                 onClick={() => api.cancelScan()}
-                className="rounded border border-rose-700/70 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-950/50"
+                className="rounded border border-rose-700/70 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-950/50 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Cancel
               </button>
@@ -568,7 +637,10 @@ export const App: React.FC = () => {
                 <React.Fragment key={b.id}>
                   {idx > 0 && <span>/</span>}
                   <button
-                    onClick={() => setBreadcrumbs(breadcrumbs.slice(0, idx + 1))}
+                    onClick={() => {
+                      comparisonReqRef.current++;
+                      setBreadcrumbs(breadcrumbs.slice(0, idx + 1));
+                    }}
                     className="rounded px-1.5 py-0.5 font-mono text-slate-200 hover:bg-slate-800"
                   >
                     {b.name}
@@ -577,20 +649,37 @@ export const App: React.FC = () => {
               ))}
             </div>
             <div className="min-h-0 flex-1">
-              <TreemapCanvas
-                nodes={heatmapNodes}
-                mode={vizMode}
-                sizeBasis={sizeBasis}
-                deltaBasis={deltaBasis}
-                emptyMessage={
-                  activeVol === null
-                    ? `${effectiveTarget || "This drive"} has not been scanned yet. Click "Scan Drive" above to build the baseline snapshot.`
-                    : undefined
-                }
-                onDrillDown={(node) =>
-                  setBreadcrumbs([...breadcrumbs, { id: node.entityId, name: node.name }])
-                }
-              />
+              {(() => {
+                const heatmapReady =
+                  heatmapContext !== null &&
+                  heatmapContext.volId === activeVol &&
+                  heatmapContext.rootId === currentRootId &&
+                  heatmapContext.seqA === seqA &&
+                  heatmapContext.seqB === seqB;
+                const currentNodes = heatmapReady ? heatmapNodes : [];
+                return (
+                  <TreemapCanvas
+                    nodes={currentNodes}
+                    mode={vizMode}
+                    sizeBasis={sizeBasis}
+                    deltaBasis={deltaBasis}
+                    emptyMessage={
+                      activeVol === null
+                        ? `${effectiveTarget || "This drive"} has not been scanned yet. Click "Scan Drive" above to build the baseline snapshot.`
+                        : undefined
+                    }
+                    onDrillDown={(node) => {
+                      if (!heatmapReady) return;
+                      comparisonReqRef.current++;
+                      setBreadcrumbs((prev) =>
+                        prev[prev.length - 1]?.id === currentRootId
+                          ? [...prev, { id: node.entityId, name: node.name }]
+                          : prev
+                      );
+                    }}
+                  />
+                );
+              })()}
             </div>
           </div>
         )}
@@ -607,7 +696,14 @@ export const App: React.FC = () => {
           />
         )}
 
-        {tab === "changes" && <ChangeExplorer rows={changes} targetSeq={seqB} />}
+        {tab === "changes" && (
+          <ChangeExplorer
+            volumeId={activeVol}
+            seqA={seqA}
+            seqB={seqB}
+            hasSnapshots={timeline.length > 0}
+          />
+        )}
 
         {tab === "analytics" && (
           <GrowthDashboard
@@ -615,10 +711,39 @@ export const App: React.FC = () => {
             snapId={timeline.find((t) => t.snapSeq === seqB)?.snapId ?? 0}
             seqA={seqA}
             snapSeq={seqB}
-            heatmapNodes={heatmapNodes}
-            changes={changes}
-            categories={categories}
-            anomalies={anomalies}
+            heatmapNodes={
+              heatmapContext !== null &&
+              heatmapContext.volId === activeVol &&
+              heatmapContext.rootId === currentRootId &&
+              heatmapContext.seqA === seqA &&
+              heatmapContext.seqB === seqB
+                ? heatmapNodes
+                : []
+            }
+            changes={
+              heatmapContext !== null &&
+              heatmapContext.volId === activeVol &&
+              heatmapContext.seqA === seqA &&
+              heatmapContext.seqB === seqB
+                ? changes
+                : []
+            }
+            categories={
+              heatmapContext !== null &&
+              heatmapContext.volId === activeVol &&
+              heatmapContext.seqA === seqA &&
+              heatmapContext.seqB === seqB
+                ? categories
+                : []
+            }
+            anomalies={
+              heatmapContext !== null &&
+              heatmapContext.volId === activeVol &&
+              heatmapContext.seqA === seqA &&
+              heatmapContext.seqB === seqB
+                ? anomalies
+                : []
+            }
           />
         )}
       </main>

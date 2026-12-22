@@ -78,6 +78,7 @@ export function squarify<T extends LayoutInput>(
 
     const rowSum = rowAreas.reduce((a, b) => a + b, 0);
     const thickness = rowSum / shortSide;
+    if (thickness <= 0 || !Number.isFinite(thickness)) break;
 
     let offset = 0;
     for (let j = 0; j < rowItems.length; j++) {

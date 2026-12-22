@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { HeatmapNode } from "../lib/tauriApi";
-import { formatBytes, LayoutRect, squarify } from "../lib/squarify";
+import { formatBytes, squarify } from "../lib/squarify";
 
 interface Props {
   nodes: HeatmapNode[];
@@ -93,10 +93,14 @@ export const TreemapCanvas: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [dims, setDims] = useState({ w: 960, h: 520 });
   const [hovered, setHovered] = useState<{
-    rect: LayoutRect<RectNode>;
+    entityId: number;
     mx: number;
     my: number;
   } | null>(null);
+
+  useEffect(() => {
+    setHovered(null);
+  }, [nodes, mode, sizeBasis, dims]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -127,9 +131,18 @@ export const TreemapCanvas: React.FC<Props> = ({
     return squarify(inputs, 2, 2, dims.w - 4, dims.h - 4);
   }, [nodes, mode, sizeBasis, dims]);
 
-  const maxAbsDelta = useMemo(
-    () => Math.max(1, ...nodes.map((n) => Math.abs(getDelta(n, sizeBasis)))),
-    [nodes, sizeBasis]
+  const maxAbsDelta = useMemo(() => {
+    let maxVal = 1;
+    for (const n of nodes) {
+      const absDelta = Math.abs(getDelta(n, sizeBasis));
+      if (absDelta > maxVal) maxVal = absDelta;
+    }
+    return maxVal;
+  }, [nodes, sizeBasis]);
+
+  const hoveredRect = useMemo(
+    () => (hovered ? rects.find((r) => r.item.entityId === hovered.entityId) ?? null : null),
+    [hovered, rects]
   );
 
   useEffect(() => {
@@ -146,7 +159,7 @@ export const TreemapCanvas: React.FC<Props> = ({
 
     for (const r of rects) {
       const { fill, stroke, hatch } = colorForNode(r.item, mode, sizeBasis, deltaBasis, maxAbsDelta);
-      const isHov = hovered?.rect.item.entityId === r.item.entityId;
+      const isHov = hoveredRect?.item.entityId === r.item.entityId;
 
       ctx.fillStyle = fill;
       ctx.fillRect(r.x + 1, r.y + 1, Math.max(0, r.w - 2), Math.max(0, r.h - 2));
@@ -197,7 +210,7 @@ export const TreemapCanvas: React.FC<Props> = ({
         ctx.restore();
       }
     }
-  }, [rects, dims, mode, sizeBasis, deltaBasis, maxAbsDelta, hovered]);
+  }, [rects, dims, mode, sizeBasis, deltaBasis, maxAbsDelta, hoveredRect]);
 
   const hitTest = (mx: number, my: number) =>
     rects.find((r) => mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h);
@@ -213,7 +226,7 @@ export const TreemapCanvas: React.FC<Props> = ({
           const mx = e.clientX - bounds.left;
           const my = e.clientY - bounds.top;
           const hit = hitTest(mx, my);
-          setHovered(hit ? { rect: hit, mx, my } : null);
+          setHovered(hit ? { entityId: hit.item.entityId, mx, my } : null);
         }}
         onMouseLeave={() => setHovered(null)}
         onClick={(e) => {
@@ -231,21 +244,21 @@ export const TreemapCanvas: React.FC<Props> = ({
         </div>
       )}
 
-      {hovered && (
+      {hovered && hoveredRect && (
         <div
           className="pointer-events-none absolute z-20 max-w-xs rounded-lg border border-slate-700 bg-slate-950/95 p-3 text-xs shadow-xl backdrop-blur"
           style={{
-            left: Math.min(hovered.mx + 14, dims.w - 250),
-            top: Math.min(hovered.my + 14, dims.h - 130),
+            left: Math.max(8, Math.min(hovered.mx + 14, dims.w - 250)),
+            top: Math.max(8, Math.min(hovered.my + 14, dims.h - 130)),
           }}
         >
-          <div className="font-semibold text-slate-100">{hovered.rect.item.name}</div>
+          <div className="font-semibold text-slate-100">{hoveredRect.item.name}</div>
           <div className="mt-1 space-y-0.5 text-slate-300">
-            <div>Allocated: {formatBytes(hovered.rect.item.newAlloc)} (prev {formatBytes(hovered.rect.item.oldAlloc)})</div>
-            <div>Logical: {formatBytes(hovered.rect.item.newLogical)} (prev {formatBytes(hovered.rect.item.oldLogical)})</div>
+            <div>Allocated: {formatBytes(hoveredRect.item.newAlloc)} (prev {formatBytes(hoveredRect.item.oldAlloc)})</div>
+            <div>Logical: {formatBytes(hoveredRect.item.newLogical)} (prev {formatBytes(hoveredRect.item.oldLogical)})</div>
             {(() => {
-              const delta = getDelta(hovered.rect.item, sizeBasis);
-              const pct = getPctChange(hovered.rect.item, sizeBasis);
+              const delta = getDelta(hoveredRect.item, sizeBasis);
+              const pct = getPctChange(hoveredRect.item, sizeBasis);
               return (
                 <div>
                   Delta ({sizeBasis === "alloc" ? "Alloc" : "Logical"}):{" "}
@@ -254,8 +267,8 @@ export const TreemapCanvas: React.FC<Props> = ({
                 </div>
               );
             })()}
-            <div>Files: {hovered.rect.item.fileCount.toLocaleString()} · State: {getEffectiveState(hovered.rect.item, sizeBasis)}</div>
-            {hovered.rect.item.isPartial && (
+            <div>Files: {hoveredRect.item.fileCount.toLocaleString()} · State: {getEffectiveState(hoveredRect.item, sizeBasis)}</div>
+            {hoveredRect.item.isPartial && (
               <div className="text-amber-400">⚠ Partial total (inaccessible subfolders)</div>
             )}
           </div>

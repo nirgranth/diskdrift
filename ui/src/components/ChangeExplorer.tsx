@@ -1,11 +1,13 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { api, DiffRow } from "../lib/tauriApi";
 import { formatBytes } from "../lib/squarify";
 
 interface Props {
-  rows: DiffRow[];
-  targetSeq: number;
+  volumeId: number | null;
+  seqA: number;
+  seqB: number;
+  hasSnapshots: boolean;
 }
 
 const BADGE_STYLE: Record<string, string> = {
@@ -19,31 +21,88 @@ const BADGE_STYLE: Record<string, string> = {
   MODIFIED_META: "bg-slate-700/40 text-slate-300 border-slate-600",
 };
 
-export const ChangeExplorer: React.FC<Props> = ({ rows, targetSeq }) => {
+const PAGE_LIMIT = 1000;
+
+export const ChangeExplorer: React.FC<Props> = ({ volumeId, seqA, seqB, hasSnapshots }) => {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState("ALL");
   const [sortBy, setSortBy] = useState<"absDelta" | "largestAdd" | "largestDel">("absDelta");
+  const comparisonKey = `${volumeId ?? ""}:${seqA}:${seqB}`;
+  const [pagination, setPagination] = useState<{ comparisonKey: string; offset: number }>({
+    comparisonKey: "",
+    offset: 0,
+  });
+  const [loaded, setLoaded] = useState<{
+    comparisonKey: string;
+    requestKey: string;
+    rows: DiffRow[];
+    totalCount: number;
+  }>({
+    comparisonKey: "",
+    requestKey: "",
+    rows: [],
+    totalCount: 0,
+  });
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = rows.filter((r) => {
-      if (typeFilter !== "ALL" && r.changeType !== typeFilter) return false;
-      if (q) {
-        const hay = `${r.oldName ?? ""} ${r.newName ?? ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    return [...list].sort((a, b) => {
-      if (sortBy === "largestAdd") return b.deltaAlloc - a.deltaAlloc;
-      if (sortBy === "largestDel") return a.deltaAlloc - b.deltaAlloc;
-      return Math.abs(b.deltaAlloc) - Math.abs(a.deltaAlloc);
-    });
-  }, [rows, search, typeFilter, sortBy]);
+  const offset = pagination.comparisonKey === comparisonKey ? pagination.offset : 0;
+  const requestKey = `${comparisonKey}:${search}:${typeFilter}:${sortBy}:${offset}`;
+
+  useEffect(() => {
+    setPagination({ comparisonKey, offset: 0 });
+  }, [comparisonKey]);
+
+  useEffect(() => {
+    if (volumeId === null || !hasSnapshots || seqA === seqB) {
+      setLoaded({ comparisonKey, requestKey, rows: [], totalCount: 0 });
+      setErrorMsg(null);
+      return;
+    }
+    let cancelled = false;
+    const delay = search.trim() ? 180 : 0;
+    const timer = setTimeout(() => {
+      api
+        .queryDiffEvents(
+          volumeId,
+          seqA,
+          seqB,
+          search.trim() || null,
+          typeFilter === "ALL" ? null : typeFilter,
+          sortBy,
+          PAGE_LIMIT,
+          offset
+        )
+        .then((page) => {
+          if (!cancelled) {
+            setLoaded({
+              comparisonKey,
+              requestKey,
+              rows: page.rows,
+              totalCount: page.totalCount,
+            });
+            setErrorMsg(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setLoaded({ comparisonKey, requestKey, rows: [], totalCount: 0 });
+            setErrorMsg(String(err));
+          }
+        });
+    }, delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [volumeId, seqA, seqB, hasSnapshots, search, typeFilter, sortBy, offset, comparisonKey, requestKey]);
+
+  const rows = loaded.comparisonKey === comparisonKey ? loaded.rows : [];
+  const totalCount = loaded.comparisonKey === comparisonKey ? loaded.totalCount : 0;
+  const isStale = loaded.requestKey !== requestKey;
 
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
-    count: filtered.length,
+    count: rows.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 40,
     overscan: 12,
@@ -54,14 +113,20 @@ export const ChangeExplorer: React.FC<Props> = ({ rows, targetSeq }) => {
       <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900 p-3 text-sm">
         <input
           type="text"
-          placeholder="Filter by filename or path..."
+          placeholder="Filter by filename..."
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPagination({ comparisonKey, offset: 0 });
+          }}
           className="w-64 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
         />
         <select
           value={typeFilter}
-          onChange={(e) => setTypeFilter(e.target.value)}
+          onChange={(e) => {
+            setTypeFilter(e.target.value);
+            setPagination({ comparisonKey, offset: 0 });
+          }}
           className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
         >
           <option value="ALL">All Change Types</option>
@@ -76,16 +141,60 @@ export const ChangeExplorer: React.FC<Props> = ({ rows, targetSeq }) => {
         </select>
         <select
           value={sortBy}
-          onChange={(e) => setSortBy(e.target.value as any)}
+          onChange={(e) => {
+            setSortBy(e.target.value as any);
+            setPagination({ comparisonKey, offset: 0 });
+          }}
           className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
         >
           <option value="absDelta">Sort: Largest |Delta|</option>
           <option value="largestAdd">Sort: Largest Increase</option>
           <option value="largestDel">Sort: Largest Decrease</option>
         </select>
-        <span className="ml-auto text-xs text-slate-400">
-          Showing {filtered.length.toLocaleString()} events
-        </span>
+        {errorMsg && <span className="text-xs text-rose-400">{errorMsg}</span>}
+        <div className="ml-auto flex items-center gap-2 text-xs text-slate-400">
+          <span>
+            {isStale
+              ? "Loading..."
+              : rows.length === 0
+              ? "Showing 0 events"
+              : `Showing ${(offset + 1).toLocaleString()}–${(
+                  offset + rows.length
+                ).toLocaleString()} of ${totalCount.toLocaleString()} events`}
+          </span>
+          {totalCount > PAGE_LIMIT && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={isStale || offset === 0}
+                onClick={() => {
+                  setPagination({
+                    comparisonKey,
+                    offset: Math.max(0, offset - PAGE_LIMIT),
+                  });
+                  parentRef.current?.scrollTo({ top: 0 });
+                }}
+                className="rounded border border-slate-700 px-2 py-0.5 text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={isStale || offset + PAGE_LIMIT >= totalCount}
+                onClick={() => {
+                  setPagination({
+                    comparisonKey,
+                    offset: offset + PAGE_LIMIT,
+                  });
+                  parentRef.current?.scrollTo({ top: 0 });
+                }}
+                className="rounded border border-slate-700 px-2 py-0.5 text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-800 bg-slate-900">
@@ -101,7 +210,7 @@ export const ChangeExplorer: React.FC<Props> = ({ rows, targetSeq }) => {
         <div ref={parentRef} className="flex-1 overflow-auto">
           <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
             {virtualizer.getVirtualItems().map((vRow) => {
-              const r = filtered[vRow.index];
+              const r = rows[vRow.index];
               const label =
                 r.oldName && r.newName && r.oldName !== r.newName
                   ? `${r.oldName} → ${r.newName}`
@@ -109,7 +218,11 @@ export const ChangeExplorer: React.FC<Props> = ({ rows, targetSeq }) => {
               return (
                 <div
                   key={vRow.key}
-                  onClick={() => r.changeType !== 'DELETED' && api.revealEntityInExplorer(r.entityId, targetSeq)}
+                  onClick={() =>
+                    !isStale &&
+                    r.changeType !== "DELETED" &&
+                    api.revealEntityInExplorer(r.entityId, seqB)
+                  }
                   style={{
                     position: "absolute",
                     top: 0,

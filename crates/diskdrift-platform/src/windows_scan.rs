@@ -2,7 +2,7 @@
 
 use crate::{
     FileId128, ScanConfig, ScanControl, ScanErrorRecord, ScanOutput, ScanStats, ScannedEntry,
-    SystemDriveInfo, UsnProbeResult, VolumeScanner, UNKNOWN_FS_TYPE,
+    SystemDriveInfo, UsnProbeResult, VolumeIdentity, VolumeScanner, UNKNOWN_FS_TYPE,
 };
 use crossbeam_deque::{Injector, Steal, Worker};
 use std::ffi::{OsStr, OsString};
@@ -22,14 +22,16 @@ use windows::Win32::Foundation::{
     WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo,
-    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetLogicalDrives, GetVolumeInformationW, GetVolumePathNameW, FILE_ATTRIBUTE_COMPRESSED,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
-    SYNCHRONIZE,
+    CreateFileW, FileBasicInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
+    FileIdInfo, FileStandardInfo, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, INVALID_FILE_SIZE,
+    OPEN_EXISTING, SYNCHRONIZE,
 };
 
 const DIR_BUFFER_BYTES: usize = 128 * 1024;
@@ -97,6 +99,64 @@ unsafe fn query_handle_file_id(handle: HANDLE) -> Result<FileId128, i32> {
     }
 }
 
+/// Strictly read-only attribute handle open: requests only `FILE_READ_ATTRIBUTES` so
+/// metadata queries succeed even when a file is held open exclusively without `FILE_SHARE_READ`.
+unsafe fn open_attributes_readonly(path: &Path) -> Result<HANDLE, i32> {
+    let wide = to_wide_null(path);
+    let handle = CreateFileW(
+        PCWSTR(wide.as_ptr()),
+        FILE_READ_ATTRIBUTES.0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    );
+    match handle {
+        Ok(h) => Ok(h),
+        Err(_) => Err(GetLastError().0 as i32),
+    }
+}
+
+pub(crate) fn query_path_link_count(path: &Path) -> Option<u32> {
+    unsafe {
+        let handle = open_attributes_readonly(path).ok()?;
+        let mut std_info = FILE_STANDARD_INFO::default();
+        let ok = GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            &mut std_info as *mut _ as *mut _,
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        ok.then(|| std_info.NumberOfLinks.max(1))
+    }
+}
+
+pub(crate) unsafe fn query_open_file_times_and_id(handle: HANDLE) -> (Option<FileId128>, i64, i64) {
+    let file_id = query_handle_file_id(handle)
+        .ok()
+        .filter(|fid| fid.hi != 0 || fid.lo != 0);
+    let mut basic = FILE_BASIC_INFO::default();
+    if GetFileInformationByHandleEx(
+        handle,
+        FileBasicInfo,
+        &mut basic as *mut _ as *mut _,
+        std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+    )
+    .is_ok()
+    {
+        (
+            file_id,
+            filetime_to_unix_ns(basic.LastWriteTime),
+            filetime_to_unix_ns(basic.CreationTime),
+        )
+    } else {
+        (file_id, 0, 0)
+    }
+}
+
 /// Queries actual physical allocated size on disk for NTFS compressed or sparse files.
 /// Never called on dehydrated cloud placeholders so OneDrive/iCloud files are never hydrated.
 unsafe fn query_compressed_alloc_size(path: &Path) -> Option<i64> {
@@ -138,7 +198,7 @@ fn checked_dir_entry_name_len(
     entry_offset: usize,
     file_name_offset: usize,
     file_name_len_bytes: usize,
-    buf_byte_len: usize,
+    record_limit: usize,
 ) -> Option<usize> {
     if !file_name_len_bytes.is_multiple_of(2) {
         return None;
@@ -146,7 +206,7 @@ fn checked_dir_entry_name_len(
     let end = entry_offset
         .checked_add(file_name_offset)?
         .checked_add(file_name_len_bytes)?;
-    if end > buf_byte_len {
+    if end > record_limit {
         return None;
     }
     Some(file_name_len_bytes / 2)
@@ -156,15 +216,32 @@ fn next_dir_entry_offset(
     entry_offset: usize,
     next_entry_offset: u32,
     buf_byte_len: usize,
-) -> Option<usize> {
+) -> Result<Option<usize>, String> {
     if next_entry_offset == 0 {
-        return None;
+        return Ok(None);
     }
-    let next = entry_offset.checked_add(next_entry_offset as usize)?;
-    if next >= buf_byte_len {
-        return None;
+    let min_record_size = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    let align = std::mem::align_of::<FILE_ID_EXTD_DIR_INFO>();
+    let delta = next_entry_offset as usize;
+    if delta < min_record_size {
+        return Err(format!(
+            "NextEntryOffset {} smaller than header size {} at offset {}",
+            delta, min_record_size, entry_offset
+        ));
     }
-    Some(next)
+    let Some(next) = entry_offset.checked_add(delta) else {
+        return Err(format!(
+            "NextEntryOffset {} overflow at offset {}",
+            delta, entry_offset
+        ));
+    };
+    if next >= buf_byte_len || !next.is_multiple_of(align) {
+        return Err(format!(
+            "Invalid NextEntryOffset {} -> {} (buf_len={})",
+            delta, next, buf_byte_len
+        ));
+    }
+    Ok(Some(next))
 }
 
 fn synthetic_file_id(seed: &str) -> FileId128 {
@@ -179,26 +256,71 @@ fn synthetic_file_id(seed: &str) -> FileId128 {
     }
 }
 
-/// Asks Windows which volume contains `path`, then for the name of that volume's file system.
-pub(crate) fn query_volume_fs_type(path: &Path) -> Option<String> {
+/// Asks Windows which volume contains `path`, then for the volume's GUID, serial, and file system.
+pub(crate) fn query_volume_identity(path: &Path) -> VolumeIdentity {
     let wide_path = to_wide_null(path);
     // The volume root can be longer than `path` when a relative path is expanded.
     let mut volume_root = vec![0u16; wide_path.len() + 1024];
     let mut fs_name = [0u16; 64];
-    unsafe {
-        GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut volume_root).ok()?;
-        GetVolumeInformationW(
+    let mut serial: u32 = 0;
+    let mut guid_buf = [0u16; 128];
+
+    let ok_root = unsafe {
+        GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut volume_root).is_ok()
+    };
+    if !ok_root {
+        return VolumeIdentity {
+            volume_guid_name: None,
+            serial: 0,
+            fs_type: UNKNOWN_FS_TYPE.to_string(),
+        };
+    }
+
+    let volume_guid_name = unsafe {
+        if GetVolumeNameForVolumeMountPointW(PCWSTR(volume_root.as_ptr()), &mut guid_buf).is_ok() {
+            guid_buf
+                .iter()
+                .position(|&c| c == 0)
+                .filter(|&len| len > 0)
+                .map(|len| String::from_utf16_lossy(&guid_buf[..len]))
+        } else {
+            None
+        }
+    };
+
+    let fs_type = unsafe {
+        if GetVolumeInformationW(
             PCWSTR(volume_root.as_ptr()),
             None,
-            None,
+            Some(&mut serial),
             None,
             None,
             Some(&mut fs_name),
         )
-        .ok()?;
+        .is_ok()
+        {
+            fs_name
+                .iter()
+                .position(|&c| c == 0)
+                .filter(|&len| len > 0)
+                .map(|len| String::from_utf16_lossy(&fs_name[..len]))
+                .unwrap_or_else(|| UNKNOWN_FS_TYPE.to_string())
+        } else {
+            UNKNOWN_FS_TYPE.to_string()
+        }
+    };
+
+    VolumeIdentity {
+        volume_guid_name,
+        serial,
+        fs_type,
     }
-    let len = fs_name.iter().position(|&c| c == 0)?;
-    (len > 0).then(|| String::from_utf16_lossy(&fs_name[..len]))
+}
+
+/// Asks Windows which volume contains `path`, then for the name of that volume's file system.
+pub(crate) fn query_volume_fs_type(path: &Path) -> Option<String> {
+    let id = query_volume_identity(path);
+    (id.fs_type != UNKNOWN_FS_TYPE).then_some(id.fs_type)
 }
 
 pub fn list_system_drives() -> Vec<SystemDriveInfo> {
@@ -295,17 +417,47 @@ impl VolumeScanner for Win32FileIdScanner {
     ) -> anyhow::Result<ScanOutput> {
         let start = Instant::now();
         let norm_root = normalize_scan_root(root);
+        let excludes: Arc<Vec<String>> = Arc::new(
+            config
+                .exclude_paths
+                .iter()
+                .map(|s| normalize_exclude(s))
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        let root_str = norm_root.to_string_lossy();
+        if is_path_excluded(&root_str, &excludes) {
+            anyhow::bail!("Scan root {:?} is excluded by configuration.", norm_root);
+        }
+        let initial_vol_id = query_volume_identity(&norm_root);
         let root_handle = unsafe {
             open_dir_readonly(&norm_root).map_err(|e| {
                 anyhow::anyhow!("Failed to open root {:?}: Win32 error {}", norm_root, e)
             })?
         };
-        let root_id = unsafe {
+        let is_root_dir = unsafe {
+            let mut std_info = FILE_STANDARD_INFO::default();
+            GetFileInformationByHandleEx(
+                root_handle,
+                FileStandardInfo,
+                &mut std_info as *mut _ as *mut _,
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+            .is_ok()
+                && std_info.Directory.as_bool()
+        };
+        if !is_root_dir {
+            unsafe {
+                let _ = CloseHandle(root_handle);
+            }
+            anyhow::bail!("Scan root {:?} is not a directory.", norm_root);
+        }
+        let (root_id, fs_supports_file_id_info) = unsafe {
             let id = query_handle_file_id(root_handle);
             let _ = CloseHandle(root_handle);
             match id {
-                Ok(fid) if fid.hi != 0 || fid.lo != 0 => fid,
-                _ => synthetic_file_id(&norm_root.to_string_lossy()),
+                Ok(fid) if fid.hi != 0 || fid.lo != 0 => (fid, true),
+                _ => (synthetic_file_id(&norm_root.to_string_lossy()), false),
             }
         };
 
@@ -354,13 +506,6 @@ impl VolumeScanner for Win32FileIdScanner {
             workers.push(w);
         }
         let stealers = Arc::new(stealers);
-        let excludes: Arc<Vec<String>> = Arc::new(
-            config
-                .exclude_paths
-                .iter()
-                .map(|s| normalize_exclude(s))
-                .collect(),
-        );
 
         thread::scope(|s| {
             for worker in workers {
@@ -421,12 +566,12 @@ impl VolumeScanner for Win32FileIdScanner {
                         };
                         idle_spins = 0;
 
-                        let path_lower = task.path.to_string_lossy().to_ascii_lowercase();
-                        if is_path_excluded(&path_lower, &excludes) {
+                        let task_path_str = task.path.to_string_lossy();
+                        if is_path_excluded(&task_path_str, &excludes) {
                             pending.fetch_sub(1, Ordering::Release);
                             continue;
                         }
-                        let has_child_exclude = has_child_exclude(&path_lower, &excludes);
+                        let has_child_exclude = has_child_exclude(&task_path_str, &excludes);
 
                         control.try_set_current_dir(&task.path);
                         let mut dir_files: u64 = 0;
@@ -454,6 +599,84 @@ impl VolumeScanner for Win32FileIdScanner {
                                     continue;
                                 }
                             };
+
+                            if fs_supports_file_id_info {
+                                match query_handle_file_id(handle) {
+                                    Ok(actual_fid)
+                                        if (actual_fid.hi != 0 || actual_fid.lo != 0)
+                                            && actual_fid == task.dir_file_id => {}
+                                    Ok(_) => {
+                                        let _ = CloseHandle(handle);
+                                        dir_denied += 1;
+                                        access_denied.fetch_add(1, Ordering::Relaxed);
+                                        control.add_progress(0, 0, dir_denied, 0);
+                                        local_errors.push(ScanErrorRecord {
+                                            dir_file_id: Some(task.dir_file_id),
+                                            path: task.path.to_string_lossy().into_owned(),
+                                            os_error_code: ERROR_ACCESS_DENIED.0 as i32,
+                                            message: "Directory file ID changed before enumeration"
+                                                .to_string(),
+                                        });
+                                        pending.fetch_sub(1, Ordering::Release);
+                                        continue;
+                                    }
+                                    Err(code) => {
+                                        let _ = CloseHandle(handle);
+                                        dir_denied += 1;
+                                        access_denied.fetch_add(1, Ordering::Relaxed);
+                                        control.add_progress(0, 0, dir_denied, 0);
+                                        local_errors.push(ScanErrorRecord {
+                                            dir_file_id: Some(task.dir_file_id),
+                                            path: task.path.to_string_lossy().into_owned(),
+                                            os_error_code: code,
+                                            message: format!(
+                                                "Failed to verify directory file ID (Win32 error {})",
+                                                code
+                                            ),
+                                        });
+                                        pending.fetch_sub(1, Ordering::Release);
+                                        continue;
+                                    }
+                                }
+                            }
+                            let mut basic = FILE_BASIC_INFO::default();
+                            if GetFileInformationByHandleEx(
+                                handle,
+                                FileBasicInfo,
+                                &mut basic as *mut _ as *mut _,
+                                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                            )
+                            .is_err()
+                            {
+                                let code = GetLastError().0 as i32;
+                                let _ = CloseHandle(handle);
+                                dir_denied += 1;
+                                access_denied.fetch_add(1, Ordering::Relaxed);
+                                control.add_progress(0, 0, dir_denied, 0);
+                                local_errors.push(ScanErrorRecord {
+                                    dir_file_id: Some(task.dir_file_id),
+                                    path: task.path.to_string_lossy().into_owned(),
+                                    os_error_code: code,
+                                    message: format!(
+                                        "Failed to query directory basic attributes (Win32 error {})",
+                                        code
+                                    ),
+                                });
+                                pending.fetch_sub(1, Ordering::Release);
+                                continue;
+                            }
+                            if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                                let _ = CloseHandle(handle);
+                                reparse_skipped.fetch_add(1, Ordering::Relaxed);
+                                local_errors.push(ScanErrorRecord {
+                                    dir_file_id: Some(task.dir_file_id),
+                                    path: task.path.to_string_lossy().into_owned(),
+                                    os_error_code: ERROR_ACCESS_DENIED.0 as i32,
+                                    message: "Directory is a reparse point".to_string(),
+                                });
+                                pending.fetch_sub(1, Ordering::Release);
+                                continue;
+                            }
 
                             let mut first_call = true;
                             loop {
@@ -513,11 +736,29 @@ impl VolumeScanner for Win32FileIdScanner {
                                         as *const FILE_ID_EXTD_DIR_INFO);
                                     let file_name_offset =
                                         std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+                                    let next_res = next_dir_entry_offset(
+                                        offset,
+                                        info.NextEntryOffset,
+                                        buf_byte_len,
+                                    );
+                                    let record_limit = match &next_res {
+                                        Ok(Some(next_off)) => *next_off,
+                                        Ok(None) => buf_byte_len,
+                                        Err(msg) => {
+                                            local_errors.push(ScanErrorRecord {
+                                                dir_file_id: Some(task.dir_file_id),
+                                                path: task.path.to_string_lossy().into_owned(),
+                                                os_error_code: -1,
+                                                message: msg.clone(),
+                                            });
+                                            break;
+                                        }
+                                    };
                                     let Some(name_len_u16) = checked_dir_entry_name_len(
                                         offset,
                                         file_name_offset,
                                         info.FileNameLength as usize,
-                                        buf_byte_len,
+                                        record_limit,
                                     ) else {
                                         local_errors.push(ScanErrorRecord {
                                             dir_file_id: Some(task.dir_file_id),
@@ -542,12 +783,8 @@ impl VolumeScanner for Win32FileIdScanner {
                                         let attrs = info.FileAttributes;
                                         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                                         let child_excluded = has_child_exclude && {
-                                            let child_lower = format!(
-                                                "{}\\{}",
-                                                path_lower.trim_end_matches(['\\', '/']),
-                                                name.to_ascii_lowercase()
-                                            );
-                                            is_path_excluded(&child_lower, &excludes)
+                                            let child_path = task.path.join(&name);
+                                            is_path_excluded(&child_path.to_string_lossy(), &excludes)
                                         };
                                         if !child_excluded {
                                             let is_reparse =
@@ -570,10 +807,15 @@ impl VolumeScanner for Win32FileIdScanner {
                                             } else if is_cloud {
                                                 cloud_placeholders.fetch_add(1, Ordering::Relaxed);
                                                 0
-                                            } else if (attrs
-                                                & (FILE_ATTRIBUTE_COMPRESSED.0
-                                                    | FILE_ATTRIBUTE_SPARSE_FILE.0))
-                                                != 0
+                                            } else if !(is_reparse
+                                                && matches!(
+                                                    info.ReparsePointTag,
+                                                    0xA000_000C | 0xA000_0003
+                                                ))
+                                                && (attrs
+                                                    & (FILE_ATTRIBUTE_COMPRESSED.0
+                                                        | FILE_ATTRIBUTE_SPARSE_FILE.0))
+                                                    != 0
                                             {
                                                 compressed_checked.fetch_add(1, Ordering::Relaxed);
                                                 let child_path = task.path.join(&name);
@@ -594,7 +836,11 @@ impl VolumeScanner for Win32FileIdScanner {
                                                 ctime_ns: filetime_to_unix_ns(info.CreationTime),
                                                 attributes: attrs,
                                                 reparse_tag: if is_reparse {
-                                                    info.ReparsePointTag
+                                                    if info.ReparsePointTag != 0 {
+                                                        info.ReparsePointTag
+                                                    } else {
+                                                        1
+                                                    }
                                                 } else {
                                                     0
                                                 },
@@ -621,14 +867,11 @@ impl VolumeScanner for Win32FileIdScanner {
                                         }
                                     }
 
-                                    let Some(next_offset) = next_dir_entry_offset(
-                                        offset,
-                                        info.NextEntryOffset,
-                                        buf_byte_len,
-                                    ) else {
-                                        break;
-                                    };
-                                    offset = next_offset;
+                                    match next_res {
+                                        Ok(Some(next_offset)) => offset = next_offset,
+                                        Ok(None) => break,
+                                        Err(_) => break,
+                                    }
                                 }
                             }
 
@@ -665,6 +908,16 @@ impl VolumeScanner for Win32FileIdScanner {
             }
         });
 
+        let final_vol_id = query_volume_identity(&norm_root);
+        if initial_vol_id.serial != 0 && final_vol_id.serial != initial_vol_id.serial {
+            anyhow::bail!(
+                "Volume identity changed during scan of {:?} (serial {:#x} -> {:#x}).",
+                norm_root,
+                initial_vol_id.serial,
+                final_vol_id.serial
+            );
+        }
+
         let stats = ScanStats {
             files_scanned: files_scanned.load(Ordering::Relaxed),
             dirs_scanned: dirs_scanned.load(Ordering::Relaxed),
@@ -675,6 +928,7 @@ impl VolumeScanner for Win32FileIdScanner {
             total_logical_bytes: total_logical.load(Ordering::Relaxed),
             total_alloc_bytes: total_alloc.load(Ordering::Relaxed),
             elapsed: start.elapsed(),
+            volume_serial: (initial_vol_id.serial != 0).then_some(initial_vol_id.serial),
         };
 
         let entries = Arc::try_unwrap(entries_out).unwrap().into_inner().unwrap();
@@ -703,11 +957,13 @@ pub fn probe_usn_journal(drive_letter: char, max_sample: usize) -> anyhow::Resul
         .build()?;
 
     let mut count = 0usize;
-    for rec in journal.try_iter_with_options(opts)? {
-        let _entry = rec?;
-        count += 1;
-        if count >= max_sample {
-            break;
+    if max_sample > 0 {
+        for rec in journal.try_iter_with_options(opts)? {
+            let _entry = rec?;
+            count += 1;
+            if count >= max_sample {
+                break;
+            }
         }
     }
 
@@ -874,13 +1130,78 @@ mod tests {
     fn dir_buffer_bounds_and_offset_checks() {
         assert_eq!(checked_dir_entry_name_len(0, 88, 12, 100), Some(6));
         assert_eq!(checked_dir_entry_name_len(0, 88, 13, 200), None); // odd byte length
-        assert_eq!(checked_dir_entry_name_len(0, 88, 14, 100), None); // exceeds buf
+        assert_eq!(checked_dir_entry_name_len(0, 88, 14, 100), None); // exceeds record_limit
         assert_eq!(checked_dir_entry_name_len(usize::MAX, 88, 4, 100), None); // overflow
 
-        assert_eq!(next_dir_entry_offset(0, 0, 128), None);
-        assert_eq!(next_dir_entry_offset(0, 64, 128), Some(64));
-        assert_eq!(next_dir_entry_offset(64, 64, 128), None); // == buf_byte_len
-        assert_eq!(next_dir_entry_offset(100, 64, 128), None); // > buf_byte_len
-        assert_eq!(next_dir_entry_offset(usize::MAX - 4, 16, usize::MAX), None); // overflow
+        assert_eq!(next_dir_entry_offset(0, 0, 256), Ok(None));
+        assert_eq!(next_dir_entry_offset(0, 96, 256), Ok(Some(96)));
+        assert!(next_dir_entry_offset(0, 8, 256).is_err()); // smaller than header
+        assert!(next_dir_entry_offset(0, 97, 256).is_err()); // unaligned
+        assert!(next_dir_entry_offset(128, 128, 256).is_err()); // == buf_byte_len
+        assert!(next_dir_entry_offset(200, 96, 256).is_err()); // > buf_byte_len
+        assert!(next_dir_entry_offset(usize::MAX - 4, 96, usize::MAX).is_err()); // overflow
+    }
+
+    #[test]
+    fn excluded_or_file_root_returns_error() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("diskdrift_ex_root_{}", stamp));
+        fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("inner.bin");
+        fs::write(&file_path, b"data").unwrap();
+
+        let ctrl = ScanControl::new();
+        let cfg = ScanConfig {
+            worker_threads: 1,
+            exclude_paths: vec![root.to_string_lossy().into_owned()],
+        };
+        assert!(Win32FileIdScanner.scan_root(&root, &cfg, &ctrl).is_err());
+        assert!(Win32FileIdScanner
+            .scan_root(&file_path, &ScanConfig::default(), &ctrl)
+            .is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_path_link_count_works_on_exclusively_locked_hardlink_and_unicode_exclude() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("diskdrift_r5_plat_{}", stamp));
+        let unicode_skip = root.join("CAFÉ");
+        let kept = root.join("kept");
+        fs::create_dir_all(&unicode_skip).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(unicode_skip.join("secret.bin"), b"skip").unwrap();
+
+        let link_a = kept.join("a.bin");
+        let link_b = kept.join("b.bin");
+        fs::write(&link_a, b"data").unwrap();
+        fs::hard_link(&link_a, &link_b).unwrap();
+
+        // Hold link_a open with share_mode(0) (no sharing for data reads/writes).
+        let _excl = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&link_a)
+            .unwrap();
+        assert_eq!(query_path_link_count(&link_a), Some(2));
+        drop(_excl);
+
+        // Scan with lowercase `café` exclusion must skip uppercase `CAFÉ` folder.
+        let ctrl = ScanControl::new();
+        let cfg = ScanConfig {
+            worker_threads: 1,
+            exclude_paths: vec![root.join("café").to_string_lossy().into_owned()],
+        };
+        let out = Win32FileIdScanner.scan_root(&root, &cfg, &ctrl).unwrap();
+        assert!(!out.entries.iter().any(|e| e.name == "CAFÉ" || e.name == "secret.bin"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

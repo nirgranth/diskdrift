@@ -22,13 +22,12 @@ try {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userProfile '.cargo' }
     $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $userProfile '.rustup' }
 
-    $neutralNames = @{
-        $userProfile               = '/user'
-        $cargoHome                 = '/cargo'
-        $rustupHome                = '/rustup'
-        $checkout                  = '/diskdrift'
-        $metadata.target_directory = '/target'
-    }
+    $neutralNames = @{}
+    if ($userProfile) { $neutralNames[$userProfile] = '/user' }
+    if ($cargoHome) { $neutralNames[$cargoHome] = '/cargo' }
+    if ($rustupHome) { $neutralNames[$rustupHome] = '/rustup' }
+    if ($checkout) { $neutralNames[$checkout] = '/diskdrift' }
+    if ($metadata.target_directory) { $neutralNames[$metadata.target_directory] = '/target' }
 
     # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1F, so paths may contain spaces.
     # It overrides RUSTFLAGS and any rustflags in Cargo config files. Flags from the

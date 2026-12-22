@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AnomalyAlert,
   api,
@@ -30,6 +30,11 @@ export const GrowthDashboard: React.FC<Props> = ({
   anomalies,
 }) => {
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+
+  useEffect(() => {
+    setExportMsg(null);
+  }, [volumeId, snapId]);
 
   const growingDirs = [...heatmapNodes]
     .filter((n) => n.isDir && n.deltaAlloc > 0)
@@ -37,30 +42,56 @@ export const GrowthDashboard: React.FC<Props> = ({
     .slice(0, 6);
 
   const largestAdded = [...changes]
-    .filter((c) => !c.isDir && (c.changeType === "ADDED" || c.changeType === "SIZE_INCREASED"))
+    .filter(
+      (c) =>
+        !c.isDir &&
+        c.deltaAlloc > 0 &&
+        (c.changeType === "ADDED" || c.changeType === "SIZE_INCREASED")
+    )
     .sort((a, b) => b.deltaAlloc - a.deltaAlloc)
     .slice(0, 6);
 
   const largestDeleted = [...changes]
-    .filter((c) => !c.isDir && (c.changeType === "DELETED" || c.changeType === "SIZE_DECREASED"))
+    .filter(
+      (c) =>
+        !c.isDir &&
+        c.deltaAlloc < 0 &&
+        (c.changeType === "DELETED" || c.changeType === "SIZE_DECREASED")
+    )
     .sort((a, b) => a.deltaAlloc - b.deltaAlloc)
     .slice(0, 6);
 
   const handleExport = async (kind: "csv" | "json" | "inventory") => {
+    if (isExporting) return;
+    setIsExporting(true);
     try {
       const ts = new Date().toISOString().slice(0, 10);
       if (kind === "csv") {
-        const res = await api.exportChangeCsv(snapId, `diskdrift_changes_snap${snapSeq}_${ts}.csv`);
+        const res = await api.exportChangeCsv(
+          snapId,
+          `diskdrift_changes_vol${volumeId}_snap${snapSeq}_${ts}.csv`
+        );
         setExportMsg(`Exported ${res.count.toLocaleString()} change events to ${res.path}`);
       } else if (kind === "json") {
-        const res = await api.exportChangeJson(volumeId, snapId, `diskdrift_report_snap${snapSeq}_${ts}.json`);
+        const res = await api.exportChangeJson(
+          volumeId,
+          snapId,
+          `diskdrift_report_vol${volumeId}_snap${snapSeq}_${ts}.json`
+        );
         setExportMsg(`Exported JSON report (${res.count.toLocaleString()} events + anomalies) to ${res.path}`);
       } else {
-        const res = await api.exportInventoryCsv(volumeId, snapSeq, `diskdrift_inventory_snap${snapSeq}_${ts}.csv`);
+        const res = await api.exportInventoryCsv(
+          volumeId,
+          snapSeq,
+          `diskdrift_inventory_vol${volumeId}_snap${snapSeq}_${ts}.csv`,
+          snapId
+        );
         setExportMsg(`Exported ${res.count.toLocaleString()} inventory rows to ${res.path}`);
       }
     } catch (err: any) {
       setExportMsg(`Export failed: ${String(err)}`);
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -87,7 +118,7 @@ export const GrowthDashboard: React.FC<Props> = ({
         </div>
         <div className="flex items-center gap-2">
           {(() => {
-            const exportsDisabled = !volumeId || !snapId || volumeId <= 0 || snapId <= 0;
+            const exportsDisabled = isExporting || !volumeId || !snapId || volumeId <= 0 || snapId <= 0;
             const btnCls =
               "rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40";
             return (

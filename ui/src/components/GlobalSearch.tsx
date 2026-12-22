@@ -13,8 +13,21 @@ export const GlobalSearch: React.FC<Props> = ({ volumeId, currentSeq }) => {
   const [extFilter, setExtFilter] = useState("");
   const [minMiB, setMinMiB] = useState(0);
   const [results, setResults] = useState<SearchHit[]>([]);
+  const [loadedKey, setLoadedKey] = useState("");
+  const [loadedContextKey, setLoadedContextKey] = useState("");
   const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const openRef = useRef(open);
+
+  const contextKey = `${volumeId}:${allHistory ? "all" : currentSeq}`;
+  const requestKey = `${contextKey}:${query.trim()}:${extFilter.trim()}:${minMiB}`;
+  const isStale = query.trim().length > 0 && loadedKey !== requestKey;
+  const visibleResults = loadedContextKey === contextKey ? results : [];
+
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -26,14 +39,25 @@ export const GlobalSearch: React.FC<Props> = ({ volumeId, currentSeq }) => {
         setOpen(false);
       }
     };
+    const onMouseDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onMouseDown);
+    };
   }, []);
 
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
       setResults([]);
+      setLoadedKey("");
+      setLoadedContextKey(contextKey);
       return;
     }
     let cancelled = false;
@@ -50,7 +74,18 @@ export const GlobalSearch: React.FC<Props> = ({ volumeId, currentSeq }) => {
         .then((hits) => {
           if (!cancelled) {
             setResults(hits);
-            setOpen(true);
+            setLoadedKey(requestKey);
+            setLoadedContextKey(contextKey);
+            if (openRef.current || document.activeElement === inputRef.current) {
+              setOpen(true);
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setResults([]);
+            setLoadedKey(requestKey);
+            setLoadedContextKey(contextKey);
           }
         });
     }, 180);
@@ -58,10 +93,10 @@ export const GlobalSearch: React.FC<Props> = ({ volumeId, currentSeq }) => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [volumeId, query, allHistory, currentSeq, extFilter, minMiB]);
+  }, [volumeId, query, allHistory, currentSeq, extFilter, minMiB, contextKey, requestKey]);
 
   return (
-    <div className="relative w-80 lg:w-96">
+    <div ref={containerRef} className="relative w-80 lg:w-96">
       <input
         ref={inputRef}
         type="text"
@@ -110,15 +145,20 @@ export const GlobalSearch: React.FC<Props> = ({ volumeId, currentSeq }) => {
           </div>
 
           <div className="max-h-80 overflow-auto divide-y divide-slate-800/70">
-            {results.length === 0 ? (
+            {isStale ? (
+              <div className="p-4 text-center text-xs text-slate-400">
+                Searching...
+              </div>
+            ) : visibleResults.length === 0 ? (
               <div className="p-4 text-center text-xs text-slate-400">
                 No matching files found.
               </div>
             ) : (
-              results.map((hit, idx) => (
+              visibleResults.map((hit, idx) => (
                 <div
                   key={`${hit.entityId}-${hit.validFromSeq}-${idx}`}
                   onClick={() =>
+                    !isStale &&
                     !hit.validToSeq &&
                     api.revealEntityInExplorer(hit.entityId, Math.max(currentSeq, hit.validFromSeq))
                   }

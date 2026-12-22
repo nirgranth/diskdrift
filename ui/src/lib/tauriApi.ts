@@ -76,6 +76,11 @@ export interface DiffRow {
   confidence: string;
 }
 
+export interface DiffPage {
+  rows: DiffRow[];
+  totalCount: number;
+}
+
 export interface SearchHit {
   entityId: number;
   name: string;
@@ -167,6 +172,30 @@ export const api = {
   async diffSnapshots(volumeId: number, seqA: number, seqB: number, limit = 500): Promise<DiffRow[]> {
     return invoke("diff_snapshots", { volumeId, seqA, seqB, limit });
   },
+  async queryDiffEvents(
+    volumeId: number,
+    seqA: number,
+    seqB: number,
+    search: string | null,
+    changeType: string | null,
+    sortBy: "absDelta" | "largestAdd" | "largestDel",
+    limit = 500,
+    offset = 0
+  ): Promise<DiffPage> {
+    return invoke("query_diff_events", {
+      volumeId,
+      seqA,
+      seqB,
+      search,
+      changeType,
+      sortBy,
+      limit,
+      offset,
+    });
+  },
+  async reconstructPath(entityId: number, seq: number): Promise<[number, string][]> {
+    return invoke("reconstruct_path", { entityId, seq });
+  },
   async getCategoryGrowth(snapId: number): Promise<CategoryGrowthRow[]> {
     return invoke("get_category_growth", { snapId });
   },
@@ -211,8 +240,13 @@ export const api = {
   async exportChangeJson(volumeId: number, snapId: number, outPath: string): Promise<ExportResult> {
     return invoke("export_change_json", { volumeId, snapId, outPath });
   },
-  async exportInventoryCsv(volumeId: number, snapSeq: number, outPath: string): Promise<ExportResult> {
-    return invoke("export_inventory_csv", { volumeId, snapSeq, outPath });
+  async exportInventoryCsv(
+    volumeId: number,
+    snapSeq: number,
+    outPath: string,
+    snapId?: number
+  ): Promise<ExportResult> {
+    return invoke("export_inventory_csv", { volumeId, snapId: snapId ?? null, snapSeq, outPath });
   },
   async revealEntityInExplorer(entityId: number, seq: number): Promise<boolean> {
     return invoke("reveal_entity_in_explorer", { entityId, seq });

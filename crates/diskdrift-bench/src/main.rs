@@ -107,10 +107,13 @@ fn main() -> Result<()> {
                 ],
             };
 
-            let norm_root = std::path::PathBuf::from(diskdrift_platform::normalize_root_path(
-                &root.to_string_lossy(),
-            ));
-            let pre_cursor = drive_letter_of_root(&norm_root).and_then(query_current_usn_cursor);
+            let norm_root_str = diskdrift_platform::normalize_user_scan_root(&root.to_string_lossy());
+            let norm_root = std::path::PathBuf::from(&norm_root_str);
+            let pre_cursor = if norm_root_str.len() == 3 {
+                drive_letter_of_root(&norm_root).and_then(query_current_usn_cursor)
+            } else {
+                None
+            };
 
             println!("Scanning {:?} with {} worker threads...", norm_root, threads);
             let output = scanner.scan_root(&norm_root, &config, &control)?;
@@ -171,13 +174,14 @@ fn main() -> Result<()> {
             b,
             limit,
         } => {
+            let (a_seq, b_seq) = if a <= b { (a, b) } else { (b, a) };
             let (store, _) = FsStore::open(&db)?;
             let start = Instant::now();
-            let rows = store.diff_snapshots(volume_id, a, b, limit)?;
+            let rows = store.diff_snapshots(volume_id, a_seq, b_seq, limit)?;
             println!(
                 "Delta diff (seq {} -> {}) returned {} rows in {:.2}ms:",
-                a,
-                b,
+                a_seq,
+                b_seq,
                 rows.len(),
                 start.elapsed().as_secs_f64() * 1000.0
             );

@@ -180,8 +180,8 @@ Outputs under `target\release\`:
 
 - `diskdrift-app.exe` — desktop binary
 - `diskdrift-bench.exe` — headless CLI binary
-- `bundle\nsis\DiskDrift_0.1.0_x64-setup.exe` — NSIS installer
-- `bundle\msi\DiskDrift_0.1.0_x64_en-US.msi` — MSI installer
+- `bundle\nsis\DiskDrift_0.1.1_x64-setup.exe` — NSIS installer
+- `bundle\msi\DiskDrift_0.1.1_x64_en-US.msi` — MSI installer
 
 ---
 

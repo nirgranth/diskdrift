@@ -2,6 +2,11 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS app_meta (
+    key                 TEXT PRIMARY KEY,
+    value               INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS volumes (
     volume_id           INTEGER PRIMARY KEY,
     volume_guid         TEXT NOT NULL UNIQUE,
@@ -14,7 +19,7 @@ CREATE TABLE IF NOT EXISTS volumes (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS snapshots (
-    snap_id             INTEGER PRIMARY KEY,
+    snap_id             INTEGER PRIMARY KEY AUTOINCREMENT,
     volume_id           INTEGER NOT NULL REFERENCES volumes(volume_id),
     snap_seq            INTEGER NOT NULL,
     parent_snap_id      INTEGER REFERENCES snapshots(snap_id),
@@ -31,6 +36,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     usn_journal_id      INTEGER,
     next_usn            INTEGER,
     error_summary       TEXT,
+    diff_config_json    TEXT,
     UNIQUE (volume_id, snap_seq)
 ) STRICT;
 
@@ -136,6 +142,9 @@ CREATE INDEX IF NOT EXISTS idx_ev_entity_seq
 
 CREATE INDEX IF NOT EXISTS idx_ev_parent_temporal
     ON entity_versions(volume_id, parent_entity_id, valid_from_seq, valid_to_seq);
+
+CREATE INDEX IF NOT EXISTS idx_ev_active_parent
+    ON entity_versions(volume_id, parent_entity_id, valid_to_seq);
 
 CREATE INDEX IF NOT EXISTS idx_ce_snap_delta
     ON change_events(snap_id, delta_alloc DESC);

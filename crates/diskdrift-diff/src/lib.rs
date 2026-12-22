@@ -1,7 +1,7 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use diskdrift_platform::FileId128;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +49,8 @@ impl MatchConfidence {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DiffConfig {
     /// Minimum file size (bytes) eligible for Tier 3 heuristic move/rename matching.
     pub heuristic_min_bytes: i64,
@@ -85,6 +86,7 @@ pub struct EntitySnapshotState {
     pub mtime_ns: i64,
     pub ctime_ns: i64,
     pub attributes: u32,
+    pub reparse_tag: u32,
     pub ext_id: Option<i64>,
     pub content_hash: Option<[u8; 32]>,
     /// Optional live path used ONLY when Tier 4 partial hashing is explicitly enabled.
@@ -113,10 +115,84 @@ pub struct ChangeEventRecord {
 
 /// Computes a fast, strictly read-only partial BLAKE3 fingerprint over:
 /// `file_len || first_window || middle_window || last_window`.
-/// Avoids reading multi-gigabyte files in full during ambiguous move verification.
+/// Avoids reading multi-gigabyte files in full during ambiguous move verification,
+/// rejects reparse points/symlinks and cloud placeholders, and uses `read_exact`
+/// plus a post-read size check so short reads or concurrent writes never corrupt hashes.
 pub fn compute_partial_blake3(path: &Path, window_bytes: usize) -> Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    compute_partial_blake3_inner(path, window_bytes, None)
+}
+
+/// Computes partial BLAKE3 while verifying on the open handle before and after reading
+/// that `file_id`, `logical_size`, and `mtime_ns` match the enumerated snapshot entry.
+pub fn compute_partial_blake3_verified(
+    path: &Path,
+    window_bytes: usize,
+    expected_file_id: FileId128,
+    expected_len: i64,
+    expected_mtime_ns: i64,
+) -> Result<[u8; 32]> {
+    compute_partial_blake3_inner(
+        path,
+        window_bytes,
+        Some((expected_file_id, expected_len, expected_mtime_ns)),
+    )
+}
+
+fn compute_partial_blake3_inner(
+    path: &Path,
+    window_bytes: usize,
+    expected: Option<(FileId128, i64, i64)>,
+) -> Result<[u8; 32]> {
+    let open_path = diskdrift_platform::to_win32_long_path(path);
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&open_path)?;
+        let meta = f.metadata()?;
+        let attrs = meta.file_attributes();
+        if !meta.is_file()
+            || (attrs
+                & (FILE_ATTRIBUTE_REPARSE_POINT
+                    | FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+                != 0
+        {
+            bail!("Refusing to hash non-regular, reparse, or cloud-placeholder path");
+        }
+        f
+    };
+    #[cfg(not(windows))]
+    let mut file = {
+        if std::fs::symlink_metadata(&open_path)?.file_type().is_symlink() {
+            bail!("Refusing to hash symlink path");
+        }
+        let f = OpenOptions::new().read(true).open(&open_path)?;
+        if !f.metadata()?.is_file() {
+            bail!("Refusing to hash non-regular file");
+        }
+        f
+    };
+
+    let pre = diskdrift_platform::query_open_file_identity(&file)?;
+    if let Some((exp_fid, exp_len, exp_mtime)) = expected {
+        if pre.file_id.is_some_and(|fid| fid != exp_fid) {
+            bail!("File identity changed before partial BLAKE3 sampling");
+        }
+        if pre.len != exp_len || pre.mtime_ns != exp_mtime {
+            bail!("File metadata changed before partial BLAKE3 sampling");
+        }
+    }
+
+    let len = u64::try_from(pre.len).map_err(|_| anyhow::anyhow!("Negative file length"))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&len.to_le_bytes());
 
@@ -125,29 +201,43 @@ pub fn compute_partial_blake3(path: &Path, window_bytes: usize) -> Result<[u8; 3
 
     if len <= w * 3 {
         // Small enough to hash sequentially in one pass
+        let mut total_read = 0u64;
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            total_read += n as u64;
             hasher.update(&buf[..n]);
         }
+        if total_read != len {
+            bail!("File size changed during sequential partial BLAKE3 read");
+        }
     } else {
+        let win_len = w as usize;
         // Start window
-        let n1 = file.read(&mut buf)?;
-        hasher.update(&buf[..n1]);
+        file.read_exact(&mut buf[..win_len])?;
+        hasher.update(&buf[..win_len]);
 
         // Middle window
         let mid_offset = (len / 2).saturating_sub(w / 2);
         file.seek(SeekFrom::Start(mid_offset))?;
-        let n2 = file.read(&mut buf)?;
-        hasher.update(&buf[..n2]);
+        file.read_exact(&mut buf[..win_len])?;
+        hasher.update(&buf[..win_len]);
 
         // End window
         let end_offset = len.saturating_sub(w);
         file.seek(SeekFrom::Start(end_offset))?;
-        let n3 = file.read(&mut buf)?;
-        hasher.update(&buf[..n3]);
+        file.read_exact(&mut buf[..win_len])?;
+        hasher.update(&buf[..win_len]);
+    }
+
+    let post = diskdrift_platform::query_open_file_identity(&file)?;
+    if post.len != pre.len
+        || post.mtime_ns != pre.mtime_ns
+        || (pre.file_id.is_some() && post.file_id != pre.file_id)
+    {
+        bail!("File changed during partial BLAKE3 sampling");
     }
 
     Ok(*hasher.finalize().as_bytes())
@@ -162,6 +252,8 @@ fn is_probable_mft_reuse(
         return true;
     }
     if !curr.is_dir
+        && ctime_tol_ns != i64::MAX
+        && ctime_tol_ns >= 0
         && prev.ctime_ns > 0
         && curr.ctime_ns > prev.ctime_ns.saturating_add(ctime_tol_ns)
         && prev.name != curr.name
@@ -179,9 +271,21 @@ fn classify_matched_pair(
 ) -> Option<ChangeEventRecord> {
     let moved = prev.parent_entity_id != curr.parent_entity_id;
     let renamed = prev.name != curr.name;
-    let size_inc = curr.logical_size > prev.logical_size || curr.alloc_size > prev.alloc_size;
-    let size_dec = curr.logical_size < prev.logical_size || curr.alloc_size < prev.alloc_size;
-    let meta_changed = prev.mtime_ns != curr.mtime_ns || prev.attributes != curr.attributes;
+    let (size_inc, size_dec) = if curr.alloc_size != prev.alloc_size {
+        (
+            curr.alloc_size > prev.alloc_size,
+            curr.alloc_size < prev.alloc_size,
+        )
+    } else {
+        (
+            curr.logical_size > prev.logical_size,
+            curr.logical_size < prev.logical_size,
+        )
+    };
+    let meta_changed = prev.mtime_ns != curr.mtime_ns
+        || prev.ctime_ns != curr.ctime_ns
+        || prev.attributes != curr.attributes
+        || prev.reparse_tag != curr.reparse_tag;
 
     let change_type = if moved && renamed {
         ChangeType::RenamedAndMoved
@@ -385,36 +489,104 @@ pub fn reconcile_snapshots(
         };
 
         if del_list.len() == 1 && add_list.len() == 1 {
-            // Tier 3: Unique unambiguous heuristic match
+            // Tier 3 (with Tier 4 verification when hashes are available):
+            // Unique heuristic bucket match, requiring an actual move or rename (never
+            // swallowing an in-place replacement with a new FileId) and matching hashes.
             let p_idx = del_list[0];
             let c_idx = add_list[0];
+            let is_move_or_rename = prev_states[p_idx].parent_entity_id
+                != curr_states[c_idx].parent_entity_id
+                || prev_states[p_idx].name != curr_states[c_idx].name;
+            if !is_move_or_rename {
+                continue;
+            }
+            let prev_hash = prev_states[p_idx].content_hash;
+            let curr_hash = curr_states[c_idx].content_hash.or_else(|| {
+                if config.enable_partial_blake3 {
+                    let curr = &curr_states[c_idx];
+                    curr.live_path.as_deref().and_then(|path| {
+                        compute_partial_blake3_verified(
+                            path,
+                            config.partial_hash_window_bytes,
+                            curr.file_id,
+                            curr.logical_size,
+                            curr.mtime_ns,
+                        )
+                        .ok()
+                    })
+                } else {
+                    None
+                }
+            });
+            let confidence = match (prev_hash, curr_hash) {
+                (Some(ph), Some(ch)) if ph != ch => continue,
+                (Some(_), Some(_)) => MatchConfidence::HashVerified,
+                _ => MatchConfidence::Heuristic,
+            };
             resolved_prev[p_idx] = true;
             resolved_curr[c_idx] = true;
             if let Some(ev) = classify_matched_pair(
                 &prev_states[p_idx],
                 &curr_states[c_idx],
-                MatchConfidence::Heuristic,
+                confidence,
             ) {
                 events.push(ev);
             }
         } else if config.enable_partial_blake3 {
-            // Tier 4: Disambiguate colliding candidates via partial BLAKE3 hash
+            // Tier 4: Disambiguate colliding candidates via partial BLAKE3 hash.
+            // Remove same-path in-place replacement pairs first so two identical files
+            // replaced at their own paths never cross-pair into reciprocal renames.
             let mut prev_hashes: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
             for &p_idx in del_list {
                 if let Some(h) = prev_states[p_idx].content_hash {
                     prev_hashes.entry(h).or_default().push(p_idx);
                 }
             }
-            for &c_idx in add_list {
-                let curr = &curr_states[c_idx];
-                let curr_hash = curr.content_hash.or_else(|| {
-                    curr.live_path.as_deref().and_then(|path| {
-                        compute_partial_blake3(path, config.partial_hash_window_bytes).ok()
+            let curr_hashes: Vec<Option<[u8; 32]>> = add_list
+                .iter()
+                .map(|&c_idx| {
+                    let curr = &curr_states[c_idx];
+                    curr.content_hash.or_else(|| {
+                        curr.live_path.as_deref().and_then(|path| {
+                            compute_partial_blake3_verified(
+                                path,
+                                config.partial_hash_window_bytes,
+                                curr.file_id,
+                                curr.logical_size,
+                                curr.mtime_ns,
+                            )
+                            .ok()
+                        })
                     })
-                });
-                if let Some(h) = curr_hash {
+                })
+                .collect();
+            let mut inplace_replaced = vec![false; add_list.len()];
+            for (i, &c_idx) in add_list.iter().enumerate() {
+                let curr = &curr_states[c_idx];
+                if let Some(h) = curr_hashes[i] {
                     if let Some(p_candidates) = prev_hashes.get_mut(&h) {
-                        if let Some(p_idx) = p_candidates.pop() {
+                        if let Some(pos) = p_candidates.iter().position(|&p_idx| {
+                            prev_states[p_idx].parent_entity_id == curr.parent_entity_id
+                                && prev_states[p_idx].name == curr.name
+                        }) {
+                            p_candidates.swap_remove(pos);
+                            inplace_replaced[i] = true;
+                        }
+                    }
+                }
+            }
+            for (i, &c_idx) in add_list.iter().enumerate() {
+                if inplace_replaced[i] {
+                    continue;
+                }
+                let curr = &curr_states[c_idx];
+                if let Some(h) = curr_hashes[i] {
+                    if let Some(p_candidates) = prev_hashes.get_mut(&h) {
+                        if let Some(pos) = p_candidates.iter().position(|&p_idx| {
+                            prev_states[p_idx].parent_entity_id != curr.parent_entity_id
+                                || prev_states[p_idx].name != curr.name
+                        }) {
+                            let p_idx = p_candidates.swap_remove(pos);
                             resolved_prev[p_idx] = true;
                             resolved_curr[c_idx] = true;
                             if let Some(ev) = classify_matched_pair(
@@ -499,6 +671,7 @@ mod tests {
             mtime_ns: 1_000,
             ctime_ns: 1_000,
             attributes: 0x20,
+            reparse_tag: 0,
             ext_id: Some(1),
             content_hash: None,
             live_path: None,
@@ -557,5 +730,97 @@ mod tests {
         assert_eq!(ren.entity_id, 3);
         assert_eq!(del.entity_id, 2);
         assert_ne!(ren.entity_id, del.entity_id);
+    }
+
+    #[test]
+    fn tier3_one_to_one_bucket_rejects_mismatched_hashes_and_verifies_matching() {
+        let mut del_a = hl_state(1, 101, 10, "old_a.bin", 2_000_000);
+        del_a.content_hash = Some([0x11u8; 32]);
+        let mut add_b = hl_state(2, 202, 10, "new_b.bin", 2_000_000);
+        add_b.content_hash = Some([0x22u8; 32]);
+
+        let cfg = DiffConfig {
+            enable_partial_blake3: true,
+            ..Default::default()
+        };
+
+        // Different hashes in a 1-to-1 heuristic bucket must NOT be conflated as a rename.
+        let mismatch_events = reconcile_snapshots(&[del_a.clone()], &[add_b], &cfg);
+        assert_eq!(mismatch_events.len(), 2);
+        assert!(mismatch_events.iter().any(|e| e.change_type == ChangeType::Deleted));
+        assert!(mismatch_events.iter().any(|e| e.change_type == ChangeType::Added));
+
+        // Matching hashes in a 1-to-1 bucket upgrade confidence to HashVerified.
+        let mut add_same = hl_state(3, 303, 10, "renamed_a.bin", 2_000_000);
+        add_same.content_hash = Some([0x11u8; 32]);
+        let verified_events = reconcile_snapshots(&[del_a], &[add_same], &cfg);
+        assert_eq!(verified_events.len(), 1);
+        assert_eq!(verified_events[0].change_type, ChangeType::Renamed);
+        assert_eq!(verified_events[0].confidence, MatchConfidence::HashVerified);
+    }
+
+    #[test]
+    fn tier3_does_not_swallow_inplace_replacement_with_new_file_id() {
+        let old = hl_state(1, 100, 10, "same.bin", 2_000_000);
+        let new = hl_state(2, 200, 10, "same.bin", 2_000_000);
+        let events = reconcile_snapshots(&[old], &[new], &DiffConfig::default());
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().any(|e| e.change_type == ChangeType::Deleted && e.entity_id == 1));
+        assert!(events.iter().any(|e| e.change_type == ChangeType::Added && e.entity_id == 2));
+    }
+
+    #[test]
+    fn tier4_does_not_cross_pair_identical_inplace_replacements() {
+        let mut old_a = hl_state(1, 100, 10, "a.bin", 2_000_000);
+        old_a.content_hash = Some([0xABu8; 32]);
+        let mut old_b = hl_state(2, 101, 10, "b.bin", 2_000_000);
+        old_b.content_hash = Some([0xABu8; 32]);
+
+        let mut new_a = hl_state(3, 200, 10, "a.bin", 2_000_000);
+        new_a.content_hash = Some([0xABu8; 32]);
+        let mut new_b = hl_state(4, 201, 10, "b.bin", 2_000_000);
+        new_b.content_hash = Some([0xABu8; 32]);
+
+        let cfg = DiffConfig {
+            enable_partial_blake3: true,
+            ..Default::default()
+        };
+        let events = reconcile_snapshots(&[old_a, old_b], &[new_a, new_b], &cfg);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events.iter().filter(|e| e.change_type == ChangeType::Deleted).count(), 2);
+        assert_eq!(events.iter().filter(|e| e.change_type == ChangeType::Added).count(), 2);
+    }
+
+    #[test]
+    fn failed_hash_verification_is_not_bypassed_by_fallback_hashing() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("diskdrift_r4_hash_{}.bin", stamp));
+        std::fs::write(&path, vec![0xAAu8; 4096]).unwrap();
+
+        let prev_hash = compute_partial_blake3(&path, 65_536).unwrap();
+        let mut prev = hl_state(1, 100, 10, "old.bin", 4096);
+        prev.mtime_ns = 123_456_789;
+        prev.content_hash = Some(prev_hash);
+
+        // Live file on disk has same content bytes/size but a DIFFERENT FileId/mtime than recorded
+        // in `curr`, so `compute_partial_blake3_verified` must reject it without falling back.
+        let mut curr = hl_state(2, 200, 10, "new.bin", 4096);
+        curr.file_id = FileId128 { hi: 999, lo: 999 };
+        curr.mtime_ns = 123_456_789;
+        curr.live_path = Some(path.clone());
+
+        let cfg = DiffConfig {
+            heuristic_min_bytes: 1,
+            enable_partial_blake3: true,
+            ..Default::default()
+        };
+        let events = reconcile_snapshots(&[prev], &[curr], &cfg);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].change_type, ChangeType::Renamed);
+        assert_eq!(events[0].confidence, MatchConfidence::Heuristic);
     }
 }

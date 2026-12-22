@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "diskdrift-analytics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "diskdrift-store",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "diskdrift-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "diskdrift-analytics",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "diskdrift-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -778,17 +778,18 @@ dependencies = [
 
 [[package]]
 name = "diskdrift-diff"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
  "diskdrift-platform",
+ "serde",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "diskdrift-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crossbeam-deque",
@@ -800,13 +801,14 @@ dependencies = [
 
 [[package]]
 name = "diskdrift-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "diskdrift-diff",
  "diskdrift-platform",
  "rusqlite",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

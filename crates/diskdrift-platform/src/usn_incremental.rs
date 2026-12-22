@@ -41,6 +41,7 @@ pub enum UsnIncrementalOutcome {
         raw_records_read: usize,
         coalesced_count: usize,
     },
+    Cancelled,
     FallbackRequired(UsnFallbackReason),
 }
 
@@ -53,6 +54,7 @@ pub struct RawUsnRecord {
     pub is_create: bool,
     pub is_delete: bool,
     pub is_rename_new: bool,
+    pub is_hard_link_change: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -66,13 +68,31 @@ pub struct CoalescedUsnEntry {
     /// True when a `FILE_DELETE` was followed by a non-create/non-delete record on the same
     /// `FileId128` (e.g., hard-link delete + sibling link modify), requiring full-scan fallback.
     pub ambiguous_delete: bool,
+    /// True when any `HARD_LINK_CHANGE` reason was observed (link added or unlinked),
+    /// requiring full-scan fallback so sibling link paths stay authoritative.
+    pub saw_hard_link_change: bool,
+}
+
+/// Returns a fallback reason if a coalesced USN entry reflects an ambiguous delete/modify,
+/// MFT slot reuse (`FILE_DELETE` followed by `FILE_CREATE` leaving the FileId live),
+/// or a hard-link topology change (`HARD_LINK_CHANGE`).
+pub fn coalesced_entry_requires_fallback(entry: &CoalescedUsnEntry) -> Option<&'static str> {
+    if entry.ambiguous_delete {
+        Some("ambiguous delete/modify on same FileId")
+    } else if entry.saw_hard_link_change {
+        Some("hard-link change on FileId")
+    } else if entry.saw_delete_before_create && !entry.saw_delete {
+        Some("MFT slot reuse (delete then create) on live FileId")
+    } else {
+        None
+    }
 }
 
 /// Coalesces multiple raw USN records for the same `FileId128` into a single summary entry.
 /// Example: 500 DATA_EXTEND writes to a log file collapse into 1 stat; a brand-new transient
 /// file created and deleted inside the same window can be skipped, while delete->create->delete
 /// retains `saw_delete_before_create` so baseline ghost entries are deleted properly, and
-/// delete->modify sets `ambiguous_delete` so `read_usn_delta` falls back cleanly.
+/// delete->modify / `HARD_LINK_CHANGE` flag fallback cleanly.
 pub fn coalesce_usn_records(records: &[RawUsnRecord]) -> HashMap<FileId128, CoalescedUsnEntry> {
     let mut map: HashMap<FileId128, CoalescedUsnEntry> = HashMap::new();
     for rec in records {
@@ -88,12 +108,14 @@ pub fn coalesce_usn_records(records: &[RawUsnRecord]) -> HashMap<FileId128, Coal
                 }
                 entry.saw_create |= rec.is_create;
                 entry.saw_delete = rec.is_delete; // latest state wins if recreated
+                entry.saw_hard_link_change |= rec.is_hard_link_change;
                 entry.latest.parent_file_id = rec.parent_file_id;
                 if !rec.name.is_empty() {
                     entry.latest.name = rec.name.clone();
                 }
                 entry.latest.is_rename_new |= rec.is_rename_new;
                 entry.latest.is_delete = rec.is_delete;
+                entry.latest.is_hard_link_change |= rec.is_hard_link_change;
             })
             .or_insert_with(|| CoalescedUsnEntry {
                 latest: rec.clone(),
@@ -101,6 +123,7 @@ pub fn coalesce_usn_records(records: &[RawUsnRecord]) -> HashMap<FileId128, Coal
                 saw_delete: rec.is_delete,
                 saw_delete_before_create: rec.is_delete && !rec.is_create,
                 ambiguous_delete: false,
+                saw_hard_link_change: rec.is_hard_link_change,
             });
     }
     map
@@ -115,8 +138,7 @@ pub mod win32_usn {
     use usn_journal_rs::{Usn, UsnReason};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-        ERROR_PATH_NOT_FOUND, HANDLE,
+        CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileCompressionInfo, FileStandardInfo,
@@ -231,10 +253,11 @@ pub mod win32_usn {
                     std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
                 )
                 .is_ok()
+                    && tag_info.ReparseTag != 0
                 {
                     tag_info.ReparseTag
                 } else {
-                    0
+                    1
                 }
             } else {
                 0
@@ -340,17 +363,31 @@ pub mod win32_usn {
         })
     }
 
-    /// Reads NTFS USN Journal records since `prev_cursor`, validates journal continuity,
-    /// coalesces by FileId, and re-stats touched entries via `OpenFileById`.
+    /// Reads NTFS USN Journal records in `[prev_cursor.next_usn, current_next_usn)`,
+    /// validates journal continuity, coalesces by FileId, and re-stats touched entries via `OpenFileById`.
     pub fn read_usn_delta(
         drive_letter: char,
         prev_cursor: UsnJournalCursor,
     ) -> UsnIncrementalOutcome {
+        read_usn_delta_with_control(drive_letter, prev_cursor, None)
+    }
+
+    pub fn read_usn_delta_with_control(
+        drive_letter: char,
+        prev_cursor: UsnJournalCursor,
+        control: Option<&crate::ScanControl>,
+    ) -> UsnIncrementalOutcome {
+        if control.is_some_and(|c| c.wait_if_paused_or_cancelled()) {
+            return UsnIncrementalOutcome::Cancelled;
+        }
         let volume = match Volume::from_drive_letter(drive_letter) {
             Ok(v) => v,
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("Access is denied") || msg.contains("os error 5") {
+                if msg.contains("Access is denied")
+                    || msg.contains("os error 5")
+                    || msg.contains("0x80070005")
+                {
                     return UsnIncrementalOutcome::FallbackRequired(
                         UsnFallbackReason::InsufficientPrivileges,
                     );
@@ -402,6 +439,7 @@ pub mod win32_usn {
             }
         };
 
+        let upper_usn: i64 = data.next_usn.into();
         let mut raw_records = Vec::new();
         let iter = match journal.try_iter_with_options(opts) {
             Ok(it) => it,
@@ -413,8 +451,15 @@ pub mod win32_usn {
         };
 
         for rec in iter {
+            if control.is_some_and(|c| c.wait_if_paused_or_cancelled()) {
+                return UsnIncrementalOutcome::Cancelled;
+            }
             match rec {
                 Ok(entry) => {
+                    let entry_usn: i64 = entry.usn.into();
+                    if entry_usn >= upper_usn {
+                        break;
+                    }
                     let fid_val: u128 = entry.fid.as_u128();
                     let pfid_val: u128 = entry.parent_fid.as_u128();
                     raw_records.push(RawUsnRecord {
@@ -430,6 +475,7 @@ pub mod win32_usn {
                         is_create: entry.reason.contains(UsnReason::FILE_CREATE),
                         is_delete: entry.reason.contains(UsnReason::FILE_DELETE),
                         is_rename_new: entry.reason.contains(UsnReason::RENAME_NEW_NAME),
+                        is_hard_link_change: entry.reason.contains(UsnReason::HARD_LINK_CHANGE),
                     });
                 }
                 Err(e) => {
@@ -454,30 +500,34 @@ pub mod win32_usn {
 
         let mut touched = Vec::with_capacity(coalesced.len());
         for (fid, entry) in coalesced {
-            if entry.ambiguous_delete {
+            if control.is_some_and(|c| c.wait_if_paused_or_cancelled()) {
+                unsafe {
+                    let _ = CloseHandle(vol_handle);
+                }
+                return UsnIncrementalOutcome::Cancelled;
+            }
+            if let Some(reason) = coalesced_entry_requires_fallback(&entry) {
                 unsafe {
                     let _ = CloseHandle(vol_handle);
                 }
                 return UsnIncrementalOutcome::FallbackRequired(
                     UsnFallbackReason::JournalReadError(format!(
-                        "ambiguous delete/modify on same FileId for '{}'",
-                        entry.latest.name
+                        "{} for '{}'",
+                        reason, entry.latest.name
                     )),
                 );
             }
-            if entry.saw_create && entry.saw_delete && !entry.saw_delete_before_create {
-                continue;
-            }
             let latest = entry.latest;
             let (is_deleted, live_stat) = if entry.saw_delete {
+                // Retain terminal deletions (even saw_create && saw_delete) because a full
+                // scan captures its USN cursor before enumeration; the store safely ignores
+                // deletions of entities absent from the baseline.
                 (true, None)
             } else {
                 match stat_by_file_id(vol_handle, fid, latest.parent_file_id, &latest.name) {
                     Ok(entry) => (false, Some(entry)),
                     Err(code)
-                        if code == ERROR_FILE_NOT_FOUND.0
-                            || code == ERROR_PATH_NOT_FOUND.0
-                            || code == ERROR_INVALID_PARAMETER.0 =>
+                        if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 =>
                     {
                         (true, None)
                     }
@@ -521,7 +571,9 @@ pub mod win32_usn {
 }
 
 #[cfg(windows)]
-pub use win32_usn::{query_current_usn_cursor, read_usn_delta, resolve_path_by_file_id};
+pub use win32_usn::{
+    query_current_usn_cursor, read_usn_delta, read_usn_delta_with_control, resolve_path_by_file_id,
+};
 
 #[cfg(not(windows))]
 pub fn query_current_usn_cursor(_drive_letter: char) -> Option<UsnJournalCursor> {
@@ -541,6 +593,15 @@ pub fn read_usn_delta(
     UsnIncrementalOutcome::FallbackRequired(UsnFallbackReason::NonNtfsOrUnsupportedPlatform)
 }
 
+#[cfg(not(windows))]
+pub fn read_usn_delta_with_control(
+    _drive_letter: char,
+    _prev_cursor: UsnJournalCursor,
+    _control: Option<&crate::ScanControl>,
+) -> UsnIncrementalOutcome {
+    UsnIncrementalOutcome::FallbackRequired(UsnFallbackReason::NonNtfsOrUnsupportedPlatform)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +614,7 @@ mod tests {
             is_create,
             is_delete,
             is_rename_new: false,
+            is_hard_link_change: false,
         }
     }
 
@@ -608,5 +670,28 @@ mod tests {
 
         // Ensure delete -> mid -> create -> delete is NOT flagged ambiguous (MFT reuse handled)
         assert!(!em.ambiguous_delete);
+        assert!(coalesced_entry_requires_fallback(em).is_none());
+
+        // delete -> create (reused live MFT slot for directory or file): MUST require fallback!
+        let live_reuse = vec![
+            rec(40, "old_dir", false, true),
+            rec(40, "new_dir", true, false),
+        ];
+        let map4 = coalesce_usn_records(&live_reuse);
+        let e4 = &map4[&FileId128 { hi: 0, lo: 40 }];
+        assert!(e4.saw_delete_before_create);
+        assert!(!e4.saw_delete);
+        assert!(coalesced_entry_requires_fallback(e4).is_some());
+
+        // HARD_LINK_CHANGE add + unlink (final link count == 1, no FILE_CREATE/FILE_DELETE):
+        // MUST require fallback!
+        let mut hl_add = rec(50, "temp_link.txt", false, false);
+        hl_add.is_hard_link_change = true;
+        let mut hl_del = rec(50, "temp_link.txt", false, false);
+        hl_del.is_hard_link_change = true;
+        let map5 = coalesce_usn_records(&[hl_add, hl_del]);
+        let e5 = &map5[&FileId128 { hi: 0, lo: 50 }];
+        assert!(e5.saw_hard_link_change);
+        assert!(coalesced_entry_requires_fallback(e5).is_some());
     }
 }
