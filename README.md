@@ -218,3 +218,17 @@ License information will be added here.
   <strong>DiskDrift</strong><br>
   Track Windows disk space changes over time.
 </p>
+
+## License
+
+DiskDrift is source-available software distributed
+under a proprietary non-commercial license.
+
+Personal and non-commercial use is permitted under
+the terms in the [LICENSE](LICENSE.md) file.
+
+Commercial use requires a separate written license
+from the copyright holder.
+
+For commercial licensing inquiries, please contact
+the project owner.
