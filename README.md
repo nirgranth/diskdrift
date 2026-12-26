@@ -210,17 +210,6 @@ The default database path for CLI commands is `diskdrift_bench.db`.
 
 ## License
 
-License information will be added here.
-
----
-
-<p align="center">
-  <strong>DiskDrift</strong><br>
-  Track Windows disk space changes over time.
-</p>
-
-## License
-
 DiskDrift is source-available software distributed
 under a proprietary non-commercial license.
 
