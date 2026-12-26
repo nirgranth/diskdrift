@@ -258,7 +258,8 @@ fn synthetic_file_id(seed: &str) -> FileId128 {
 
 /// Asks Windows which volume contains `path`, then for the volume's GUID, serial, and file system.
 pub(crate) fn query_volume_identity(path: &Path) -> VolumeIdentity {
-    let wide_path = to_wide_null(path);
+    let long_path = crate::to_win32_long_path(path);
+    let wide_path = to_wide_null(&long_path);
     // The volume root can be longer than `path` when a relative path is expanded.
     let mut volume_root = vec![0u16; wide_path.len() + 1024];
     let mut fs_name = [0u16; 64];
@@ -1203,5 +1204,28 @@ mod tests {
         let out = Win32FileIdScanner.scan_root(&root, &cfg, &ctrl).unwrap();
         assert!(!out.entries.iter().any(|e| e.name == "CAFÉ" || e.name == "secret.bin"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_volume_identity_handles_long_paths_consistently() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("diskdrift_volid_{}", stamp));
+        let mut deep = base.clone();
+        for i in 0..10 {
+            deep = deep.join(format!("segment_{:02}_abcdefghijklmnopqrstuvwxyz", i));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        assert!(deep.to_string_lossy().len() > 260);
+
+        let root_id = query_volume_identity(&base);
+        let deep_id = query_volume_identity(&deep);
+        assert_ne!(root_id.serial, 0);
+        assert_eq!(root_id.serial, deep_id.serial);
+        assert_eq!(root_id.volume_guid_name, deep_id.volume_guid_name);
+
+        let _ = fs::remove_dir_all(crate::to_win32_long_path(&base));
     }
 }

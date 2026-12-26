@@ -673,7 +673,8 @@ impl FsStore {
         mount_point: &str,
         serial: u32,
     ) -> Result<(String, Option<(i64, i64)>)> {
-        let base_guid = Self::base_volume_guid(mount_point);
+        let norm_mount = diskdrift_platform::normalize_root_path(mount_point);
+        let base_guid = Self::base_volume_guid(&norm_mount);
         if serial != 0 {
             let serial_i64 = serial as i64;
             #[cfg(windows)]
@@ -687,7 +688,7 @@ impl FsStore {
                  WHERE mount_point = ?1 AND volume_serial = ?2
                  ORDER BY volume_id ASC LIMIT 1";
             if let Some((vid, guid, vs)) = conn
-                .query_row(by_serial_sql, params![mount_point, serial_i64], |r| {
+                .query_row(by_serial_sql, params![&norm_mount, serial_i64], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
                 })
                 .optional()?
@@ -710,19 +711,21 @@ impl FsStore {
             let has_known_serial_sql =
                 "SELECT 1 FROM volumes WHERE mount_point = ?1 AND volume_serial != 0 LIMIT 1";
             let has_serialized: Option<i64> = conn
-                .query_row(has_known_serial_sql, params![mount_point], |r| r.get(0))
+                .query_row(has_known_serial_sql, params![&norm_mount], |r| r.get(0))
                 .optional()?;
             if has_serialized.is_some() {
                 bail!(
                     "Volume serial unavailable for '{}', refusing to match or overwrite existing serialized volume history.",
-                    mount_point
+                    norm_mount
                 );
             }
             return Ok((base_guid, existing));
         }
         let serial_i64 = serial as i64;
         match existing {
-            Some((vid, existing_serial)) if existing_serial == serial_i64 => {
+            Some((vid, existing_serial))
+                if existing_serial == serial_i64 || existing_serial == 0 =>
+            {
                 Ok((base_guid, Some((vid, existing_serial))))
             }
             Some(_) => {
@@ -741,20 +744,32 @@ impl FsStore {
     }
 
     pub fn lookup_volume(&self, mount_point: &str) -> Result<Option<i64>> {
-        let vol_id = diskdrift_platform::query_volume_identity(Path::new(mount_point));
-        match Self::resolve_volume_guid_in_conn(&self.conn, mount_point, vol_id.serial) {
+        let norm_mount = diskdrift_platform::normalize_root_path(mount_point);
+        let vol_id = diskdrift_platform::query_volume_identity(Path::new(&norm_mount));
+        match Self::resolve_volume_guid_in_conn(&self.conn, &norm_mount, vol_id.serial) {
             Ok((_, existing)) => Ok(existing.map(|(id, _)| id)),
             Err(_) => Ok(None),
         }
     }
 
+    pub fn backfill_volume_serial(&self, volume_id: i64, serial: u32) -> Result<()> {
+        if serial != 0 {
+            self.conn.execute(
+                "UPDATE volumes SET volume_serial = ?1 WHERE volume_id = ?2 AND volume_serial = 0",
+                params![serial as i64, volume_id],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn ensure_volume(&self, mount_point: &str, fs_type: &str) -> Result<i64> {
-        let guid = Self::base_volume_guid(mount_point);
+        let norm_mount = diskdrift_platform::normalize_root_path(mount_point);
+        let guid = Self::base_volume_guid(&norm_mount);
         self.conn.execute(
             "INSERT OR IGNORE INTO volumes
              (volume_guid, mount_point, fs_type, volume_serial, cluster_size, total_bytes, created_at)
              VALUES (?1, ?2, ?3, 0, 0, 0, ?4)",
-            params![guid, mount_point, fs_type, unix_now()],
+            params![guid, norm_mount, fs_type, unix_now()],
         )?;
         let vol_id: i64 = self.conn.query_row(
             "SELECT volume_id FROM volumes WHERE volume_guid = ?1",
@@ -778,12 +793,13 @@ impl FsStore {
         if scan.cancelled {
             bail!("Refusing to commit a cancelled scan as a completed snapshot.");
         }
-        let vol_identity = diskdrift_platform::query_volume_identity(Path::new(mount_point));
+        let norm_mount = diskdrift_platform::normalize_root_path(mount_point);
+        let vol_identity = diskdrift_platform::query_volume_identity(Path::new(&norm_mount));
         if let Some(scan_serial) = scan.stats.volume_serial {
             if vol_identity.serial != scan_serial {
                 bail!(
                     "Volume identity changed before commit for '{}' (scan serial {:#x}, current serial {:#x}).",
-                    mount_point,
+                    norm_mount,
                     scan_serial,
                     vol_identity.serial
                 );
@@ -794,7 +810,7 @@ impl FsStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (guid, existing) =
-            Self::resolve_volume_guid_in_conn(&tx, mount_point, vol_identity.serial)?;
+            Self::resolve_volume_guid_in_conn(&tx, &norm_mount, vol_identity.serial)?;
         let volume_id = match existing {
             Some((vid, existing_serial)) => {
                 if existing_serial == 0 && vol_identity.serial != 0 {
@@ -812,7 +828,7 @@ impl FsStore {
                      VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
                     params![
                         guid,
-                        mount_point,
+                        norm_mount,
                         fs_type,
                         vol_identity.serial as i64,
                         unix_now()
@@ -2747,6 +2763,83 @@ mod tests {
     }
 
     #[test]
+    fn zero_serial_volume_is_backfilled_not_duplicated_across_scans() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("diskdrift_vol_claim_{}", stamp));
+        let db_path = std::env::temp_dir().join(format!("diskdrift_vol_claim_{}.db", stamp));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        let mount = diskdrift_platform::normalize_root_path(&root.to_string_lossy());
+        let (mut store, _) = FsStore::open(&db_path).unwrap();
+
+        let real_fs = diskdrift_platform::volume_fs_type(&root);
+        let vol_id_initial = store.ensure_volume(&mount, &real_fs).unwrap();
+        let scan1 = diskdrift_platform::default_scanner()
+            .scan_root(
+                &root,
+                &diskdrift_platform::ScanConfig::default(),
+                &diskdrift_platform::ScanControl::new(),
+            )
+            .unwrap();
+        store
+            .commit_full_snapshot(vol_id_initial, &scan1, &DiffConfig::default(), None)
+            .unwrap();
+        store
+            .commit_full_snapshot(vol_id_initial, &scan1, &DiffConfig::default(), None)
+            .unwrap();
+
+        // Subsequent commit_full_snapshot_for_mount must claim & backfill vol_id_initial
+        // instead of creating a duplicate volume row.
+        std::fs::write(root.join("b.txt"), b"world").unwrap();
+        let scan3 = diskdrift_platform::default_scanner()
+            .scan_root(
+                &root,
+                &diskdrift_platform::ScanConfig::default(),
+                &diskdrift_platform::ScanControl::new(),
+            )
+            .unwrap();
+        let (vol_id_3, sum_3) = store
+            .commit_full_snapshot_for_mount(
+                &mount,
+                &real_fs,
+                0,
+                &scan3,
+                &DiffConfig::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(vol_id_3, vol_id_initial);
+        assert_eq!(sum_3.snap_seq, 3);
+
+        let (vol_id_4, sum_4) = store
+            .commit_full_snapshot_for_mount(
+                &format!("{}\\", mount),
+                &real_fs,
+                0,
+                &scan3,
+                &DiffConfig::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(vol_id_4, vol_id_initial);
+        assert_eq!(sum_4.snap_seq, 4);
+
+        let volumes = store.list_volumes().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].snapshot_count, 4);
+        assert_eq!(store.lookup_volume(&mount).unwrap(), Some(vol_id_initial));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+        for suffix in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(db_path.with_extension(suffix));
+        }
+    }
+
+    #[test]
     fn multi_volume_roots_and_move_diff_work() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4261,9 +4354,23 @@ mod tests {
         assert_eq!(tl.len(), 1);
         assert_eq!(tl[0].total_alloc_bytes, i64::MAX);
 
-        // Bug #7: zero-serial base volume is NOT claimed by a new known-serial volume at same mount
-        let (_, _existing) = FsStore::resolve_volume_guid_in_conn(store.connection(), "C:\\", 0x1234_5678).unwrap();
-        assert!(_existing.is_none());
+        // Zero-serial base volume is claimed (not duplicated) when a serialized scan arrives
+        let (claimed_guid, claimed) =
+            FsStore::resolve_volume_guid_in_conn(store.connection(), "C:\\", 0x1234_5678).unwrap();
+        assert_eq!(claimed_guid, "vol:C:\\");
+        assert_eq!(claimed, Some((vol_ntfs, 0)));
+        store.backfill_volume_serial(vol_ntfs, 0x1234_5678).unwrap();
+        // Subsequent lookups/resolutions match the backfilled serial cleanly, while a different
+        // non-zero serial at the same mount still creates a distinct scoped volume.
+        let (same_guid, same_existing) =
+            FsStore::resolve_volume_guid_in_conn(store.connection(), "c:", 0x1234_5678).unwrap();
+        assert_eq!(same_guid, "vol:C:\\");
+        assert_eq!(same_existing, Some((vol_ntfs, 0x1234_5678)));
+        let (other_guid, other_existing) =
+            FsStore::resolve_volume_guid_in_conn(store.connection(), "\\\\?\\C:\\", 0xDEAD_BEEF)
+                .unwrap();
+        assert_eq!(other_guid, "vol:C:\\#deadbeef");
+        assert!(other_existing.is_none());
 
         // Round 5 Bug #5: drilling into recreated directory with changed casing compares against baseline
         let vol_case = store.ensure_volume("M:\\", "NTFS").unwrap();

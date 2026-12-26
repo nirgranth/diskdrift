@@ -55,7 +55,7 @@ impl FsStore {
             "SELECT v.volume_id, v.mount_point, v.fs_type, v.total_bytes,
                     (SELECT COUNT(*) FROM snapshots s WHERE s.volume_id = v.volume_id AND s.status = 'COMPLETED')
              FROM volumes v
-             ORDER BY v.mount_point ASC",
+             ORDER BY v.mount_point ASC, v.volume_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(VolumeSummary {

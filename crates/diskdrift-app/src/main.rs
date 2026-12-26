@@ -7,8 +7,8 @@ use diskdrift_platform::usn_incremental::{
 };
 use diskdrift_platform::{
     default_scanner, drive_letter_of_path as drive_letter_of,
-    list_system_drives as platform_list_drives, normalize_user_scan_root, to_win32_long_path,
-    volume_fs_type, ScanConfig, ScanControl, SystemDriveInfo,
+    list_system_drives as platform_list_drives, normalize_user_scan_root, query_volume_identity,
+    to_win32_long_path, volume_fs_type, ScanConfig, ScanControl, SystemDriveInfo,
 };
 use diskdrift_store::queries::{HeatmapNode, SnapshotTimelinePoint, VolumeSummary};
 use diskdrift_store::{
@@ -594,13 +594,16 @@ async fn start_scan(
 
                             let store_arc = Arc::clone(&state.store);
                             let fs_type_inc = fs_type.clone();
+                            let norm_root_inc = norm_root.clone();
                             let ctrl_commit = Arc::clone(&control);
                             let inc_res = tauri::async_runtime::spawn_blocking(move || {
+                                let vol_identity = query_volume_identity(Path::new(&norm_root_inc));
                                 let mut store = store_arc.lock().unwrap();
                                 if ctrl_commit.is_cancelled() {
                                     return Ok::<_, anyhow::Error>(None);
                                 }
                                 store.update_volume_metadata(vol_id, &fs_type_inc, total_bytes)?;
+                                store.backfill_volume_serial(vol_id, vol_identity.serial)?;
                                 let inc = store.commit_incremental_snapshot_checked(
                                     vol_id,
                                     Some((prev.snap_id, cursor)),
